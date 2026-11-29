@@ -588,9 +588,11 @@ func TestPostgresOutageBuffersThenFlushes(t *testing.T) {
 
 	p.setDown(false)
 	eventually(t, 30*time.Second, "the buffered events to be written", func() bool { return rows() == 60 })
-	if got := metric(t, reg, "switchyard_usage_events_written_total"); got != 60 {
-		t.Errorf("written = %v, want 60", got)
-	}
+	// The rows are visible at commit, but the writer counts a batch only
+	// after WriteBatch returns, so wait for the counter too.
+	eventually(t, 5*time.Second, "the written counter to reach 60", func() bool {
+		return metric(t, reg, "switchyard_usage_events_written_total") == 60
+	})
 	eventually(t, 5*time.Second, "the queue to drain", func() bool { return metric(t, reg, "switchyard_usage_queue_depth") == 0 })
 }
 
