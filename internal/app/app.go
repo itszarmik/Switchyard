@@ -78,6 +78,7 @@ import (
 	"switchyard/internal/eval"
 	"switchyard/internal/gateway"
 	"switchyard/internal/judge"
+	"switchyard/internal/promptcache"
 	"switchyard/internal/providers"
 	"switchyard/internal/ratelimit"
 	"switchyard/internal/server"
@@ -377,7 +378,8 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 	gw, err := gateway.New(gateway.Options{
 		Config: cfg, Logger: logger, Registry: registry,
 		Clock: clk.now, Ledger: led, Budgets: st.budgets, BudgetStoreCheck: budgetCheck, ConfigVersion: snap.Version(),
-		Cache: st.cache, Streams: enf, PropagateTrace: cfg.Telemetry.Tracing.Enabled && cfg.Telemetry.Tracing.PropagateUpstream,
+		Cache: st.cache, PromptCache: promptCacheStorage(cfg, rdb), Streams: enf,
+		PropagateTrace: cfg.Telemetry.Tracing.Enabled && cfg.Telemetry.Tracing.PropagateUpstream,
 	})
 	if err != nil {
 		_ = a.closeStorage(context.Background())
@@ -718,6 +720,22 @@ func newCacheStorage(cfg *config.Config, state *redis.Client, logger *slog.Logge
 	return gateway.CacheOptions{Store: cache.NewRedisStore(rdb), Namespaces: cache.NewRedisNamespaces(state)}, rdb, nil
 }
 
+// promptCacheStorage returns the prompt-cache affinity store (DESIGN
+// §11.4): the state Redis instance, through state (the budget store's
+// client), when storage.mode is redis, so that every replica routes a
+// conversation to the deployment that holds its prefix; in memory, capped
+// at prompt_cache.max_entries, otherwise. Its entries are small and
+// short-lived (prompt_cache.affinity_ttl), so they sit next to the
+// budgets in the instance that never evicts; a lookup that fails is a
+// miss, and after consecutive failures a circuit skips Redis for a while
+// (promptcache.Circuit), so that requests stop waiting for it.
+func promptCacheStorage(cfg *config.Config, state *redis.Client) gateway.PromptCacheOptions {
+	if state == nil {
+		return gateway.PromptCacheOptions{Store: promptcache.NewMemoryStore(cfg.PromptCache.MaxEntries, time.Now)}
+	}
+	return gateway.PromptCacheOptions{Store: promptcache.NewCircuit(promptcache.NewRedisStore(state), promptcache.CircuitOptions{})}
+}
+
 // newSemanticCache returns the semantic cache and the deployment it embeds
 // with: semantic_cache.embedding_model resolved to one deployment, which
 // every policy that enables the semantic cache must permit
@@ -835,6 +853,9 @@ func (a *App) Run(ctx, forceCtx context.Context) error {
 		wctx, wcancel := context.WithTimeout(cctx, cacheCloseTimeout)
 		if werr := a.gw.CloseCache(wctx); werr != nil {
 			a.log.Warn("response cache: writes were abandoned at shutdown", "error", werr)
+		}
+		if werr := a.gw.CloseAffinity(wctx); werr != nil {
+			a.log.Warn("prompt-cache affinity: records were abandoned at shutdown", "error", werr)
 		}
 		wcancel()
 	}

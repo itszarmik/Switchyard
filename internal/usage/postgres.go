@@ -231,6 +231,7 @@ var ledgerColumns = []string{
 	"tags", "config_version",
 	"profile", "routing_mode", "shadow_deployment", "shadow_cost_usd", "shadow_cost_known",
 	"category",
+	"cache_write_1h_tokens",
 }
 
 // WriteBatch implements batchStore. It copies the batch into a temporary
@@ -321,6 +322,9 @@ type pricingSnapshot struct {
 	Output      string `json:"output,omitempty"`
 	CachedInput string `json:"cached_input,omitempty"`
 	CacheWrite  string `json:"cache_write,omitempty"`
+	// CacheWrite1h is omitted when unset, as every price is, so rows of
+	// deployments without it keep the snapshot they had before.
+	CacheWrite1h string `json:"cache_write_1h,omitempty"`
 }
 
 // eventRow converts ev to a row in ledgerColumns order. Text is made valid
@@ -339,16 +343,18 @@ func eventRow(ev *Event) []any {
 		ev.Tokens.Input, ev.Tokens.CachedInput, ev.Tokens.CacheWrite, ev.Tokens.Output,
 		ev.UsageKnown, ev.UsageEstimated, numeric(ev.Cost), ev.CostKnown,
 		pricingSnapshot{
-			Input:       ev.Pricing.Input.String(),
-			Output:      ev.Pricing.Output.String(),
-			CachedInput: ev.Pricing.CachedInput.String(),
-			CacheWrite:  ev.Pricing.CacheWrite.String(),
+			Input:        ev.Pricing.Input.String(),
+			Output:       ev.Pricing.Output.String(),
+			CachedInput:  ev.Pricing.CachedInput.String(),
+			CacheWrite:   ev.Pricing.CacheWrite.String(),
+			CacheWrite1h: ev.Pricing.CacheWrite1h.String(),
 		},
 		cleanText(ev.BaselineModel), numeric(ev.BaselineCost), numeric(ev.OverheadCost),
 		ev.LatencyMS, ev.TTFTMS, tags, cleanText(ev.ConfigVersion),
 		cleanText(ev.Profile), cleanText(ev.RoutingMode), cleanText(ev.ShadowDeployment),
 		numeric(ev.ShadowCost), ev.ShadowCostKnown,
 		cleanText(ev.Category),
+		ev.Tokens.CacheWrite1h,
 	}
 }
 

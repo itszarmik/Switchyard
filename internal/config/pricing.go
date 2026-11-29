@@ -23,7 +23,7 @@ func ParseChangeFrom(s string) (time.Time, error) {
 
 // Sets reports whether the change gives at least one price.
 func (c PriceChange) Sets() bool {
-	return c.Input.IsSet() || c.Output.IsSet() || c.CachedInput.IsSet() || c.CacheWrite.IsSet()
+	return c.Input.IsSet() || c.Output.IsSet() || c.CachedInput.IsSet() || c.CacheWrite.IsSet() || c.CacheWrite1h.IsSet()
 }
 
 // At returns the prices in force at t: p with every change whose From is
@@ -41,6 +41,7 @@ func (p Pricing) At(t time.Time) Pricing {
 		for _, f := range []struct{ dst, src *Price }{
 			{&out.Input, &c.Input}, {&out.Output, &c.Output},
 			{&out.CachedInput, &c.CachedInput}, {&out.CacheWrite, &c.CacheWrite},
+			{&out.CacheWrite1h, &c.CacheWrite1h},
 		} {
 			if f.src.IsSet() {
 				*f.dst = *f.src

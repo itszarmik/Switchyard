@@ -78,9 +78,32 @@ type dep struct {
 	d               *catalog.Deployment
 	chat            bool
 	inNano, outNano uint64 // nano-USD per million tokens; 0 if unset
-	health          *health.Deployment
-	provider        *health.Provider
+	// cachedNano, writeNano and write1hNano are the cache-read, cache-write
+	// and 1-hour cache-write prices, falling back as cost accounting does
+	// (usage.Cost): an unset cache_write_1h to cache_write, and any unset
+	// one to input.
+	cachedNano, writeNano, write1hNano uint64
+	// breakpoint reports a deployment whose prompt cache works only at
+	// breakpoints and that gets the client's markers
+	// (catalog.Deployment.CachesAtBreakpoints); caching an Anthropic one
+	// with the prompt_caching capability, which also gets the gateway's
+	// automatic ones.
+	breakpoint, caching bool
+	health              *health.Deployment
+	provider            *health.Provider
 }
+
+// MinBreakpointTokens is the input estimate from which the cost estimate
+// prices uncached input at the cache-write price on a deployment where
+// breakpoints will be placed. Below its model's minimum (512 tokens on
+// Claude's 5-generation models, up to 4,096 on older ones) Anthropic
+// writes nothing and bills input; 1,024 errs toward not charging a write
+// that does not happen, without a per-model table.
+const MinBreakpointTokens = 1024
+
+// providerAnthropic is the provider type whose deployments take cache
+// breakpoints.
+const providerAnthropic = "anthropic"
 
 // New returns a Router over cat. tracker supplies breaker, cooldown,
 // concurrency and latency state: the gateway's Tracker, or a Batch of it
@@ -100,6 +123,11 @@ func New(cat *catalog.Catalog, tracker health.Registry, cfg config.Routing) *Rou
 			x := dep{d: d, chat: m.Type == config.ModelTypeChat}
 			x.inNano, _ = nanoPerMillion(d.Prices.Input)
 			x.outNano, _ = nanoPerMillion(d.Prices.Output)
+			x.cachedNano = priceOr(d.Prices.CachedInput, x.inNano)
+			x.writeNano = priceOr(d.Prices.CacheWrite, x.inNano)
+			x.write1hNano = priceOr(d.Prices.CacheWrite1h, x.writeNano)
+			x.breakpoint = d.CachesAtBreakpoints()
+			x.caching = d.ProviderType == providerAnthropic && d.Capabilities.Has(schema.CapPromptCaching)
 			if tracker != nil {
 				x.health = tracker.Deployment(d.ID, d.Provider,
 					health.LatencyHint{TTFT: d.LatencyHint.TTFT, TokensPerSec: d.LatencyHint.TokensPerSec})
@@ -158,6 +186,44 @@ type Input struct {
 	// Downgrade, if set, explains a budget soft-threshold profile
 	// downgrade; it is copied to Explanation.Downgrade.
 	Downgrade string
+	// Affinity, when set, is the deployment whose provider reported
+	// caching a prefix of this request, for the cache-aware estimate
+	// (DESIGN §11.4).
+	Affinity *Affinity
+	// BudgetOut is the output estimate budget admission charges (max_tokens
+	// when the request sets it, else the gateway's default), which the
+	// pessimistic estimate of the remaining-budget cap uses, so that the
+	// two agree. 0 means EstOut, for inputs built without a gateway.
+	BudgetOut int64
+	// ClientBreakpoints reports that the request carries the client's
+	// cache_control markers, which go to every deployment that caches at
+	// breakpoints (catalog.Deployment.CachesAtBreakpoints);
+	// AutoBreakpoints that the gateway places automatic ones on Anthropic
+	// deployments with prompt_caching (the client having sent none).
+	// Where markers go, the estimate prices the uncached input at
+	// cache_write, or cache_write_1h with BreakpointsTTL1h, from
+	// MinBreakpointTokens on, and the pessimistic estimate (budgets)
+	// prices all input so.
+	ClientBreakpoints, AutoBreakpoints, BreakpointsTTL1h bool
+}
+
+// Affinity is a prefix of the request that a deployment's provider holds
+// in its cache, as the affinity store recorded it.
+type Affinity struct {
+	// Deployment is the deployment that served the prefix.
+	Deployment string
+	// Tokens is the cached plus written input tokens its provider
+	// reported for it: the estimate takes up to that many of the
+	// request's input tokens at the deployment's cached_input price.
+	Tokens int64
+	// Match is the kind of the matched position: promptcache.KindPrompt,
+	// KindTurn or KindPrefix.
+	Match string
+	// ReadClient and ReadAuto report whether a deployment that caches at
+	// breakpoints can read the matched position with the client's
+	// markers, and with the automatic ones (promptcache.Readable). Other
+	// providers cache implicitly and need neither.
+	ReadClient, ReadAuto bool
 }
 
 // InputTokens is the input-token estimate of n bytes of text for a model
@@ -214,6 +280,15 @@ type state struct {
 	ttft    time.Duration
 	noTTFT  bool
 	cost    femto
+	// pessimistic is the estimate the remaining-budget cap uses, as
+	// budget admission prices the request: no cached discount, and all
+	// input at the cache-write price where breakpoints go.
+	pessimistic femto
+	// cached is the input tokens estimated as read from the provider's
+	// cache, and written that the uncached ones are priced as cache
+	// writes.
+	cached  int64
+	written bool
 	tier    int
 	ranked  catalog.Candidate
 	rank    int
@@ -259,6 +334,10 @@ func (r *Router) Decide(in Input) (Decision, error) {
 	}
 
 	estOut := max(in.EstOut, 0)
+	budgetOut := max(in.BudgetOut, 0)
+	if budgetOut == 0 {
+		budgetOut = estOut
+	}
 	imageTokens := max(in.ImageTokens, 0)
 	estIn := func(ratio float64) int64 { return InputTokens(in.InputBytes, ratio) + imageTokens }
 	a := in.Assessment
@@ -290,7 +369,7 @@ func (r *Router) Decide(in Input) (Decision, error) {
 		if c.reason == "" {
 			survivors = append(survivors, x.d)
 		}
-		c.estimate(x, a, estIn(x.d.Model.TokenRatio), estOut)
+		c.estimate(x, a, estIn(x.d.Model.TokenRatio), estOut, budgetOut, &in)
 	}
 
 	// The catalog's capability and context filters, once per token ratio
@@ -348,12 +427,12 @@ func (r *Router) Decide(in Input) (Decision, error) {
 	}
 
 	// Cost caps, then health, which comes last so that it is read only for
-	// candidates that could otherwise take the request.
-	capFemto, capKind := costCap(pol.MaxCostPerRequestNano, in.BudgetRemainingMicro)
-	capText := ""
-	if capKind != "" {
-		capText = capKind + " " + capFemto.String() + " USD"
-	}
+	// candidates that could otherwise take the request. The per-request
+	// cap bounds the expected spend, so it reads the cache-aware
+	// estimate; the remaining budget reads the pessimistic one, as budget
+	// admission does, so that a candidate it keeps is never refused for
+	// budget once chosen. The lower cap is checked first, to name it.
+	caps := costCaps(pol.MaxCostPerRequestNano, in.BudgetRemainingMicro)
 	anyHealthOnly := false
 	for k := range cands {
 		c := &cands[k]
@@ -361,11 +440,18 @@ func (r *Router) Decide(in Input) (Decision, error) {
 			continue
 		}
 		x := &r.deps[c.dep]
-		if capKind != "" {
-			if c.reason = capReason(x.d.Pricing.Known, c.cost, capFemto, capText); c.reason != "" {
-				c.hard = false
-				continue
+		for _, cp := range caps {
+			cost := c.cost
+			if cp.budget {
+				cost = c.pessimistic
 			}
+			if c.reason = capReason(x.d.Pricing.Known, cost, cp.limit, cp.text); c.reason != "" {
+				c.hard = false
+				break
+			}
+		}
+		if !c.hard {
+			continue
 		}
 		if reason := healthReason(x); reason != "" {
 			c.reason, c.hard = reason, false
@@ -389,6 +475,7 @@ func (r *Router) Decide(in Input) (Decision, error) {
 			Hinted:     a.Hinted,
 		},
 		Estimates:     Estimates{InputTokens: estIn(requestedRatio(in)), OutputTokens: estOut},
+		PromptCache:   promptCacheInfo(in.Affinity),
 		QualityBar:    round4(bar),
 		Plan:          []string{},
 		Relaxed:       []string{},
@@ -534,9 +621,45 @@ func (r *Router) Decide(in Input) (Decision, error) {
 }
 
 // estimate fills the cost estimate, and for a chat model q̂ and est_ttft.
-func (c *state) estimate(x *dep, a quality.Assessment, estIn, estOut int64) {
+//
+// The cost is cache-aware (DESIGN §9.1, §11.4): on the deployment of the
+// request's affinity match, up to the tokens its provider reported for
+// the prefix are priced at cached_input, provided the request can read
+// them (a deployment that caches at breakpoints only through a breakpoint
+// at or after the matched position; others always); on a deployment the request carries
+// breakpoints to, the uncached input of a request of at least
+// MinBreakpointTokens is priced as a cache write; everything else is
+// priced at input, and the output at output.
+//
+// The pessimistic estimate, which the remaining-budget cap reads, is the
+// one budget admission computes: no cached discount, all input at the
+// cache-write price where breakpoints go (with no minimum), and the
+// output at outBudget, admission's own output estimate (Input.BudgetOut).
+func (c *state) estimate(x *dep, a quality.Assessment, estIn, estOut, outBudget int64, in *Input) {
+	estIn = max(estIn, 0)
+	sent := x.breakpoint && (in.ClientBreakpoints || in.AutoBreakpoints && x.caching)
+	if af := in.Affinity; af != nil && af.Deployment == x.d.ID {
+		readable := !x.breakpoint || in.ClientBreakpoints && af.ReadClient || in.AutoBreakpoints && x.caching && af.ReadAuto
+		if readable {
+			c.cached = min(max(af.Tokens, 0), estIn)
+		}
+	}
+	writeNano := x.writeNano
+	if in.BreakpointsTTL1h {
+		writeNano = x.write1hNano
+	}
+	inPrice, pessIn := x.inNano, x.inNano
+	if sent {
+		pessIn = max(writeNano, x.inNano)
+		if estIn >= MinBreakpointTokens && estIn > c.cached {
+			inPrice, c.written = writeNano, true
+		}
+	}
 	if x.d.Pricing.Known {
-		c.cost = mulFemto(uint64(max(estIn, 0)), x.inNano).add(mulFemto(uint64(max(estOut, 0)), x.outNano))
+		c.cost = mulFemto(uint64(max(c.cached, 0)), x.cachedNano).
+			add(mulFemto(uint64(max(estIn-c.cached, 0)), inPrice)).
+			add(mulFemto(uint64(max(estOut, 0)), x.outNano))
+		c.pessimistic = mulFemto(uint64(estIn), pessIn).add(mulFemto(uint64(max(outBudget, 0)), x.outNano))
 	}
 	if !x.chat {
 		return
@@ -631,6 +754,36 @@ func requestedRatio(in Input) float64 {
 	return in.Resolution.Model.TokenRatio
 }
 
+// costCapItem is one cost cap: its limit, its text for reasons, and
+// whether it is the remaining budget, which reads the pessimistic
+// estimate.
+type costCapItem struct {
+	limit  femto
+	text   string
+	budget bool
+}
+
+// costCaps returns the cost caps in force, the lower first: the
+// per-request cap in nano-USD (0 means none) and the remaining budget in
+// micro-USD (negative means unknown), compared exactly.
+func costCaps(maxCostNano, budgetMicro int64) []costCapItem {
+	var out []costCapItem
+	if maxCostNano > 0 {
+		f := nanoToFemto(maxCostNano)
+		out = append(out, costCapItem{limit: f, text: "max_cost_per_request " + f.String() + " USD"})
+	}
+	if budgetMicro >= 0 {
+		f := microToFemto(budgetMicro)
+		item := costCapItem{limit: f, text: "remaining budget " + f.String() + " USD", budget: true}
+		if len(out) > 0 && f.cmp(out[0].limit) < 0 {
+			out = append([]costCapItem{item}, out...)
+		} else {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 // costCap returns the cost cap in force and its name, or "" for none: the
 // lower of the per-request cap in nano-USD (0 means none) and the remaining
 // budget in micro-USD (negative means unknown), compared exactly.
@@ -662,7 +815,8 @@ func capReason(known bool, cost, capFemto femto, capText string) string {
 // CostCapReason returns why the per-request cost cap of pol excludes d for
 // a request of estIn input and estOut output tokens, in the words Decide
 // uses, or "" when it fits or pol sets no cap. The gateway applies it to
-// embedding deployments, which Decide does not route.
+// embedding deployments, which Decide does not route. It prices input at
+// input only: embeddings have no prompt cache.
 func CostCapReason(pol *policy.Effective, d *catalog.Deployment, estIn, estOut int64) string {
 	capFemto, capKind := costCap(pol.MaxCostPerRequestNano, -1)
 	if capKind == "" {
@@ -767,6 +921,13 @@ func (r *Router) explainCandidates(exp *Explanation, cands []state) {
 		} else {
 			info.Notes = append(info.Notes, NotePricingUnknown)
 		}
+		info.EstCachedTokens = c.cached
+		if c.cached > 0 {
+			info.Notes = append(info.Notes, NotePromptCacheWarm)
+		}
+		if c.written {
+			info.Notes = append(info.Notes, NoteCacheWrite)
+		}
 		exp.Candidates[k] = info
 	}
 }
@@ -783,6 +944,24 @@ func (r *Router) noEligible(in Input, cands []state) error {
 		e.Exclusions[k] = catalog.Exclusion{Deployment: r.deps[cands[k].dep].d.ID, Reason: cands[k].reason}
 	}
 	return e
+}
+
+// priceOr returns p in nano-USD per million tokens, or def when it is
+// unset.
+func priceOr(p config.Price, def uint64) uint64 {
+	if !p.IsSet() {
+		return def
+	}
+	n, _ := nanoPerMillion(p)
+	return n
+}
+
+// promptCacheInfo explains an affinity match, or returns nil for none.
+func promptCacheInfo(af *Affinity) *PromptCacheInfo {
+	if af == nil {
+		return nil
+	}
+	return &PromptCacheInfo{Match: af.Match, Deployment: af.Deployment, Tokens: af.Tokens}
 }
 
 // nonNil returns s, or an empty slice for nil, so that JSON shows [].

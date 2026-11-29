@@ -120,6 +120,10 @@ type Effective struct {
 	// headers do not change it (the X-Switchyard-Cache header only
 	// narrows it, in the gateway).
 	Cache config.CachePolicy
+	// PromptCache is the prompt-cache configuration in force, with
+	// defaults applied, chosen as Cache is: the base policy's block,
+	// replaced whole by the governance rule's set.prompt_cache.
+	PromptCache config.PromptCachePolicy
 	// Warnings explain header values that were ignored because they would
 	// have loosened the policy. The gateway returns them in the
 	// X-Switchyard-Policy-Warning response header.

@@ -27,7 +27,7 @@ defaults, then the file and its includes, then the environment overrides
 
 **Reload.** SIGHUP or `POST /admin/v1/reload` applies a changed file
 without a restart, except for these keys and everything under them, which
-are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`. So do the
+are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `prompt_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`. So do the
 features a reload turns on that are built only at startup: the semantic
 cache (`policies[].cache.semantic`), shadow sampling
 (`policies[].shadow.sample_rate`) and, with `storage.mode: redis`, a
@@ -66,6 +66,7 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | [`evaluation`](#evaluation) | object | - | `evaluation` configures the judge and shadow sampling. |
 | [`cache`](#cache) | object | - | `cache` holds gateway-wide response-cache limits (DESIGN §11). Whether a request is cached is set per policy (`policy.cache`). |
 | [`semantic_cache`](#semantic_cache) | object | - | `semantic_cache` configures the embedding model and lookup budget of the semantic cache (DESIGN §11.3). |
+| [`prompt_cache`](#prompt_cache) | object | - | `prompt_cache` holds the gateway-wide settings of the prompt-cache affinity store (DESIGN §11.4). Whether a request uses affinity or gets automatic cache breakpoints is set per policy (`policy.prompt_cache`). |
 | [`rate_limits`](#rate_limits) | object | - | `rate_limits` holds gateway-wide rate-limit settings; the limits themselves are per tenant and key. |
 | [`telemetry`](#telemetry) | object | - | `telemetry` configures tracing (DESIGN §15.3). |
 
@@ -135,6 +136,7 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `providers[].timeouts.first_token` | duration | `30s` | `first_token` bounds a stream's wait for its first event. It applies to streams only: a non-streaming response arrives only after the whole generation, so `total` and the request's deadline bound it instead. Default 30s. |
 | `providers[].timeouts.idle` | duration | `60s` | `idle` bounds the gap between streamed chunks, measured only while the gateway waits for the upstream, not while it writes to its client. Default 60s. |
 | `providers[].timeouts.total` | duration | `10m` | `total` bounds the whole upstream call, including the full streamed response. Default 10m. routing.request_timeout bounds the whole request too, so a total longer than it never applies: validation warns, as it does for a first_token or idle longer than total. |
+| `providers[].forward_cache_control` | boolean | `false` | `forward_cache_control`, for a type openai provider, forwards clients' cache_control markers (on messages, content parts, tools and tool functions) instead of removing them: for an OpenAI-compatible host that proxies Claude and accepts them, such as OpenRouter. OpenAI itself rejects unknown members, so they are removed by default. It means nothing for other provider types (the anthropic adapter always forwards them, the gemini adapter never does), so setting it on one is an error. Default false. |
 
 ## models
 
@@ -157,15 +159,17 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `models[].deployments[].pricing.input` | decimal | - | `input` is the price of input tokens that are not read from a cache. Every price is in USD per million tokens; one that is not set is unknown. |
 | `models[].deployments[].pricing.output` | decimal | - | `output` is the price of output tokens. |
 | `models[].deployments[].pricing.cached_input` | decimal | - | `cached_input` is the price of input tokens read from the provider's prompt cache (a cache hit). |
-| `models[].deployments[].pricing.cache_write` | decimal | - | `cache_write` is the price of input tokens written to the cache, where the provider charges one per token. |
+| `models[].deployments[].pricing.cache_write` | decimal | - | `cache_write` is the price of input tokens written to the cache, where the provider charges one per token: on Anthropic, a write with the default 5-minute lifetime. |
+| `models[].deployments[].pricing.cache_write_1h` | decimal | - | `cache_write_1h` is the price of input tokens written to Anthropic's cache with the 1-hour lifetime (2× input on Anthropic). Unset, such writes are priced at cache_write, and without that at input. |
 | `models[].deployments[].pricing.source` | string | - | `source` is the URL the prices were checked against. |
 | `models[].deployments[].pricing.checked` | string | - | `checked` is the date the prices were last checked, as YYYY-MM-DD. |
 | `models[].deployments[].pricing.changes` | list of objects | - | `changes` are announced price changes, in strictly increasing from order. Each replaces the prices it gives, from its from time on; a price it omits keeps its value from before the change. The catalog resolves the prices in force whenever the gateway builds its snapshot, and the gateway rebuilds it at each change, so costs, budgets and routing switch on time without a reload. `switchyard catalog lint` notes the next change and changes already in force, which belong in the prices above. |
 | `models[].deployments[].pricing.changes[].from` | string | - | `from` is when the change takes effect: a date as YYYY-MM-DD, which means 00:00 UTC, or an RFC 3339 timestamp with its offset, such as 2026-12-01T00:00:00-08:00, for a provider that names a time zone. Required. |
-| `models[].deployments[].pricing.changes[].input` | decimal | - | `input`, when set, is the input price from `from` on; unset keeps the one in force before the change. `output`, `cached_input` and `cache_write` work the same way. |
+| `models[].deployments[].pricing.changes[].input` | decimal | - | `input`, when set, is the input price from `from` on; unset keeps the one in force before the change. `output`, `cached_input`, `cache_write` and `cache_write_1h` work the same way. |
 | `models[].deployments[].pricing.changes[].output` | decimal | - | `output`, when set, is the output price from `from` on. |
 | `models[].deployments[].pricing.changes[].cached_input` | decimal | - | `cached_input`, when set, is the cache-read price from `from` on. |
 | `models[].deployments[].pricing.changes[].cache_write` | decimal | - | `cache_write`, when set, is the cache-write price from `from` on. |
+| `models[].deployments[].pricing.changes[].cache_write_1h` | decimal | - | `cache_write_1h`, when set, is the 1-hour cache-write price from `from` on. |
 | `models[].deployments[].capabilities` | list of strings | - | `capabilities`, when set, replaces the model's list for this deployment (for example a host that lacks parallel tool calls). |
 | `models[].deployments[].tags` | list of strings | - | `tags` are added to the provider's tags for this deployment. |
 | `models[].deployments[].quality_offset` | number | - | `quality_offset` adjusts the model's quality priors for this deployment, e.g. -0.02 for a quantized variant. Must be in [-1, 1]. |
@@ -306,6 +310,10 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `policies[].rules[].set.cache.semantic.min_similarity` | number | `0.95` | `min_similarity` is the cosine similarity a match needs, in (0, 1]. Default 0.95. |
 | `policies[].rules[].set.cache.semantic.ttl` | duration | `72h` | `ttl` is how long an entry is served. Default 72h. |
 | `policies[].rules[].set.cache.semantic.max_chars` | integer | `2000` | `max_chars` is the longest last user message eligible, in characters. Default 2000. |
+| `policies[].rules[].set.prompt_cache` | object (optional) | - | `prompt_cache`, when set, replaces the policy's whole prompt_cache block (with the same defaults). Only governance rules may set it. |
+| `policies[].rules[].set.prompt_cache.affinity` | boolean (optional) | `true` | `affinity` makes routing cache-aware: a deployment that recently served the same prompt prefix for the tenant, and whose provider reported cached or written tokens for it, is estimated with those tokens at its cached_input price when the request can read them (on Anthropic, only through a breakpoint), so it keeps the conversation whenever staying is cheaper. Only hashes, deployment ids and token counts are stored, never content. Default true. |
+| `policies[].rules[].set.prompt_cache.breakpoints` | string | `off` | `breakpoints` is off or auto. With auto, a request to an Anthropic deployment that carries no cache_control markers of its own gets two: one at the end of the tools and system prompt, one on its last message block. A write costs 1.25× input (2× for 1h) and pays off from the first read. Client markers are forwarded to Anthropic either way. Default off. |
+| `policies[].rules[].set.prompt_cache.ttl` | string | `5m` | `ttl` is 5m or 1h: the lifetime of the automatic markers. 1h writes are priced at cache_write_1h. Default 5m. |
 | `policies[].shadow` | object | - | `shadow` configures shadow sampling for this policy's traffic. It is off unless `sample_rate` &gt; 0. |
 | `policies[].shadow.sample_rate` | number | - | `sample_rate` is the fraction of eligible requests sampled, in [0, 1]. |
 | `policies[].cache` | object | - | `cache` configures the response caches for this policy's chat requests (DESIGN §11). Both caches are off unless enabled. |
@@ -319,6 +327,10 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `policies[].cache.semantic.min_similarity` | number | `0.95` | `min_similarity` is the cosine similarity a match needs, in (0, 1]. Default 0.95. |
 | `policies[].cache.semantic.ttl` | duration | `72h` | `ttl` is how long an entry is served. Default 72h. |
 | `policies[].cache.semantic.max_chars` | integer | `2000` | `max_chars` is the longest last user message eligible, in characters. Default 2000. |
+| `policies[].prompt_cache` | object | - | `prompt_cache` configures how this policy's chat requests use the providers' prompt caches (DESIGN §11.4): cache-aware routing and automatic Anthropic cache breakpoints. |
+| `policies[].prompt_cache.affinity` | boolean (optional) | `true` | `affinity` makes routing cache-aware: a deployment that recently served the same prompt prefix for the tenant, and whose provider reported cached or written tokens for it, is estimated with those tokens at its cached_input price when the request can read them (on Anthropic, only through a breakpoint), so it keeps the conversation whenever staying is cheaper. Only hashes, deployment ids and token counts are stored, never content. Default true. |
+| `policies[].prompt_cache.breakpoints` | string | `off` | `breakpoints` is off or auto. With auto, a request to an Anthropic deployment that carries no cache_control markers of its own gets two: one at the end of the tools and system prompt, one on its last message block. A write costs 1.25× input (2× for 1h) and pays off from the first read. Client markers are forwarded to Anthropic either way. Default off. |
+| `policies[].prompt_cache.ttl` | string | `5m` | `ttl` is 5m or 1h: the lifetime of the automatic markers. 1h writes are priced at cache_write_1h. Default 5m. |
 
 ## quality_overrides
 
@@ -368,6 +380,17 @@ Keys at the top level of the file. Sections that hold further keys link to their
 |---|---|---|---|
 | `semantic_cache.embedding_model` | string | - | `embedding_model` is the catalog embedding model, or model@provider, that embeds last user messages. Required when any policy enables the semantic cache. The message is sent to that deployment. |
 | `semantic_cache.lookup_timeout` | duration | `150ms` | `lookup_timeout` bounds the embedding and the vector search together; a lookup that takes longer is a miss. Default 150ms. |
+
+## prompt_cache
+
+`prompt_cache` holds the gateway-wide settings of the prompt-cache affinity store (DESIGN §11.4). Whether a request uses affinity or gets automatic cache breakpoints is set per policy (`policy.prompt_cache`).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `prompt_cache.affinity_ttl` | duration | `5m` | `affinity_ttl` is how long an affinity entry lasts after the response that recorded it, matching the provider's 5-minute cache lifetime; a request with 1-hour markers records its entries for 1h. Every record refreshes it. Default 5m. |
+| `prompt_cache.lookback` | integer | `8` | `lookback` is how many earlier positions of the conversation a request looks up besides its whole prompt and its tools-and-system prefix. Positions count the messages that are not system or developer messages: the previous turn's prompt is 2 back (an answer and a question), and a tool step adds one assistant message plus one message per tool result, so a step of 8 parallel calls is 9 back. Default 8. |
+| `prompt_cache.lookup_timeout` | duration | `20ms` | `lookup_timeout` bounds the affinity lookup; one that takes longer is a miss, counted as an error. Default 20ms. |
+| `prompt_cache.max_entries` | integer | `100000` | `max_entries` caps the in-memory store (storage.mode memory), which evicts the least recently used entry. Default 100000. |
 
 ## rate_limits
 

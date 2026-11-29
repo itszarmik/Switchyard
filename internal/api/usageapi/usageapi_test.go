@@ -86,7 +86,7 @@ func TestTenantReport(t *testing.T) {
 		"verification": map[string]any{"min_samples": 30.0, "min_pass_rate": 0.9, "bound": "wilson_lower_90"},
 		"totals": withoutShadow(map[string]any{
 			"requests": 3.0, "errors": 1.0, "unpriced_requests": 0.0,
-			"tokens":   map[string]any{"input": 30.0, "cached_input": 0.0, "cache_write": 0.0, "output": 15.0},
+			"tokens":   map[string]any{"input": 30.0, "cached_input": 0.0, "cache_write": 0.0, "cache_write_1h": 0.0, "output": 15.0},
 			"cost_usd": "1.750000000000001", "baseline_cost_usd": "2.000000000000001", "overhead_usd": "0",
 			"savings_usd":           map[string]any{"routing": "0.25", "cache": "0", "net": "0.25"},
 			"projected_savings_usd": "0.4",
@@ -95,7 +95,7 @@ func TestTenantReport(t *testing.T) {
 		"groups": []any{
 			withoutShadow(map[string]any{
 				"model": "m2", "requests": 1.0, "errors": 1.0, "unpriced_requests": 0.0,
-				"tokens":   map[string]any{"input": 10.0, "cached_input": 0.0, "cache_write": 0.0, "output": 5.0},
+				"tokens":   map[string]any{"input": 10.0, "cached_input": 0.0, "cache_write": 0.0, "cache_write_1h": 0.0, "output": 5.0},
 				"cost_usd": "1.5", "baseline_cost_usd": "1.5", "overhead_usd": "0",
 				"savings_usd":           map[string]any{"routing": "0", "cache": "0", "net": "0"},
 				"projected_savings_usd": "0",
@@ -103,7 +103,7 @@ func TestTenantReport(t *testing.T) {
 			}),
 			withoutShadow(map[string]any{
 				"model": "m1", "requests": 2.0, "errors": 0.0, "unpriced_requests": 0.0,
-				"tokens":   map[string]any{"input": 20.0, "cached_input": 0.0, "cache_write": 0.0, "output": 10.0},
+				"tokens":   map[string]any{"input": 20.0, "cached_input": 0.0, "cache_write": 0.0, "cache_write_1h": 0.0, "output": 10.0},
 				"cost_usd": "0.250000000000001", "baseline_cost_usd": "0.500000000000001", "overhead_usd": "0",
 				"savings_usd":           map[string]any{"routing": "0.25", "cache": "0", "net": "0.25"},
 				"projected_savings_usd": "0.4",

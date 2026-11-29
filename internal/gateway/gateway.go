@@ -91,6 +91,9 @@ type Options struct {
 	// Cache holds the response caches (DESIGN §11). Its zero value keeps
 	// them in memory.
 	Cache CacheOptions
+	// PromptCache holds the prompt-cache affinity store (DESIGN §11.4).
+	// Its zero value keeps it in memory.
+	PromptCache PromptCacheOptions
 	// Streams, when set, caps each key's concurrent streams: a streaming
 	// chat or legacy completion request takes a slot once it is decoded,
 	// a cached replay included, and holds it until its response ends. Nil
@@ -115,8 +118,8 @@ type Options struct {
 // Its state comes in two parts. The long-lived part (shared) is built once,
 // by New: the metrics, the health tracker, whose breaker, cooldown and
 // latency state is keyed by deployment ID, the budget store, the ledger,
-// the response caches with their coalescer and write pool, and the shadow
-// runner. The config-derived part (snapshot) is immutable and is replaced
+// the response caches with their coalescer and write pool, the
+// prompt-cache affinity store, and the shadow runner. The config-derived part (snapshot) is immutable and is replaced
 // as a whole by Reload: the catalog, the adapters, the policy engine, the
 // router, the routing settings and the budget scopes. Each request loads
 // the current snapshot once, when it starts, and uses it to the end, so a
@@ -154,6 +157,8 @@ type shared struct {
 	propagate bool
 	// cache is the response caches.
 	cache *cacheLayer
+	// affinity is the prompt-cache affinity store.
+	affinity *affinityLayer
 }
 
 // snapshot is the gateway's state derived from one configuration. It is
@@ -244,6 +249,7 @@ func New(opts Options) (*Gateway, error) {
 		sh.now = time.Now
 	}
 	sh.cache = newCacheLayer(cfg.Cache, opts.Cache, sh.now)
+	sh.affinity = newAffinityLayer(cfg.PromptCache, opts.PromptCache, sh.now)
 	met, err := newMetrics(opts.Registry)
 	if err != nil {
 		return nil, err
@@ -447,7 +453,10 @@ type Info struct {
 	Attempts int
 	// RouteReason says why the deployment was chosen: cheapest_eligible,
 	// pinned (model@provider), preferred (a policy preference tier
-	// decided), quality_relaxed or latency_relaxed (a soft check was
+	// decided), prefix_affinity (the primary is the deployment that served
+	// this prefix, and its estimate includes the cached discount),
+	// quality_relaxed
+	// or latency_relaxed (a soft check was
 	// relaxed), budget_downgrade (a budget's soft profile is in force),
 	// observe (observe mode served what was asked for), or fallback:<kind>
 	// when a fallback answered, kind being the failure that caused the

@@ -73,6 +73,10 @@ type routeRequest struct {
 	keep func(d *catalog.Deployment) string
 	// dryRun is set for the explain endpoint: no metrics are counted.
 	dryRun bool
+	// promptCache is set for a chat completion (not the legacy
+	// completions shim): its prompt-cache affinity is looked up (see
+	// lookupAffinity).
+	promptCache bool
 }
 
 // routed is the outcome of routing one request.
@@ -113,6 +117,8 @@ type routed struct {
 	shadow *catalog.Deployment
 	// reason is the route reason before any fallback.
 	reason string
+	// pc is the request's prompt-cache state (see lookupAffinity).
+	pc promptState
 }
 
 // observe reports whether the request runs in observe mode.
@@ -236,6 +242,7 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 		}
 	}
 
+	g.lookupAffinity(ctx, rr, rt)
 	in := router.Input{
 		Requested:            rt.requested,
 		Resolution:           rt.res,
@@ -245,6 +252,7 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 		ImageTokens:          rt.inImages,
 		EstOut:               rt.routeOut,
 		ContextOut:           rt.estOut,
+		BudgetOut:            rt.estOut,
 		Drop:                 g.drop,
 		Assessment:           rt.assessment,
 		Policy:               rt.eff,
@@ -252,6 +260,7 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 		Keep:                 g.keeper(rr.keep),
 		Downgrade:            downgrade,
 	}
+	affinityInput(&in, &rt.pc, rr.chat)
 	full, ferr := g.decide(in)
 	rt.full = full
 	rt.fullOK = ferr == nil
@@ -282,6 +291,10 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 	}
 	in.Auto = false
 	in.Policy.Substitution = policy.SubstitutionPinned
+	// Affinity steers the decision observe mode measures, not the one it
+	// serves: the served deployment is the client's model, chosen as
+	// without the prompt cache, while its breakpoints still cost writes.
+	in.Affinity = nil
 	var serr *Error
 	rt.pinned, serr = g.decide(in)
 	rt.served = &rt.pinned
@@ -507,8 +520,9 @@ func exclusions(exp router.Explanation) []catalog.Exclusion {
 
 // baseReason is the route reason of a routed request before any fallback:
 // observe, budget_downgrade, pinned (model@provider), quality_relaxed,
-// latency_relaxed, preferred (a preference tier decided the primary), or
-// cheapest_eligible.
+// latency_relaxed, preferred (a preference tier decided the primary),
+// prefix_affinity (the primary is the prompt-cache affinity match,
+// estimated with cached tokens), or cheapest_eligible.
 func baseReason(rt *routed) string {
 	dec := rt.served
 	switch {
@@ -524,6 +538,8 @@ func baseReason(rt *routed) string {
 		return reasonLatencyRelaxed
 	case preferred(dec, rt.eff):
 		return reasonPreferred
+	case prefixAffinity(rt):
+		return reasonPrefixAffinity
 	}
 	return reasonCheapest
 }

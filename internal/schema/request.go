@@ -92,6 +92,9 @@ type Message struct {
 	// Content is the raw content value: a string, an array of parts, or
 	// null. It is nil when the field is absent.
 	Content json.RawMessage
+	// Raw is the whole message as the client sent it, for the prompt
+	// cache's prefix hashes (internal/promptcache).
+	Raw json.RawMessage
 }
 
 // StreamOptions is the decoded stream_options object.
@@ -208,10 +211,10 @@ func invalidType(param, want string, got json.RawMessage) *RequestError {
 func decodeMessage(raw json.RawMessage) Message {
 	m, ok := members(raw)
 	if !ok {
-		return Message{}
+		return Message{Raw: raw}
 	}
 	role, _ := member[string](m, "role")
-	return Message{Role: role, Content: m["content"]}
+	return Message{Role: role, Content: m["content"], Raw: raw}
 }
 
 // Model returns the requested model, as the client sent it.
@@ -403,6 +406,17 @@ func (r *ChatRequest) WithMessages(raw json.RawMessage) *ChatRequest {
 	c := *r
 	c.obj = r.obj.clone()
 	c.obj.set(fieldMessages, raw)
+	return &c
+}
+
+// WithTools returns a copy of r whose tools field is raw, encoded as is.
+// raw must hold the same tools in the same order: only members the
+// gateway does not read, such as cache_control, may differ. r itself is
+// unchanged.
+func (r *ChatRequest) WithTools(raw json.RawMessage) *ChatRequest {
+	c := *r
+	c.obj = r.obj.clone()
+	c.obj.set(fieldTools, raw)
 	return &c
 }
 

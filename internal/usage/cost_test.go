@@ -234,3 +234,50 @@ func TestBaselineCost(t *testing.T) {
 		t.Errorf("embedding baseline = %s, %v; want 0.25, true", emb, ok)
 	}
 }
+
+// TestCacheWrite1h checks the 1-hour write class: FromUsage splits it out
+// of cache_write_tokens, Cost prices it at cache_write_1h, falling back to
+// cache_write and then to input, and Add sums it.
+func TestCacheWrite1h(t *testing.T) {
+	u := &schema.Usage{PromptTokens: 10_000, CompletionTokens: 100, PromptTokensDetails: &schema.PromptTokensDetails{
+		CachedTokens: 6000, CacheWriteTokens: 3000, CacheWrite1hTokens: 2000,
+	}}
+	got := FromUsage(u)
+	want := Tokens{Input: 1000, CachedInput: 6000, CacheWrite: 1000, CacheWrite1h: 2000, Output: 100}
+	if got != want {
+		t.Errorf("FromUsage = %+v, want %+v", got, want)
+	}
+	// More 1-hour writes than writes: clamped to the writes.
+	odd := FromUsage(&schema.Usage{PromptTokens: 10, PromptTokensDetails: &schema.PromptTokensDetails{CacheWriteTokens: 4, CacheWrite1hTokens: 9}})
+	if odd.CacheWrite != 0 || odd.CacheWrite1h != 4 || odd.Input != 6 {
+		t.Errorf("FromUsage of an inconsistent usage = %+v", odd)
+	}
+
+	p := pricing(t, "3", "15", "0.3", "3.75")
+	p.CacheWrite1h = mustPrice(t, "6")
+	tests := []struct {
+		name string
+		p    config.Pricing
+		want string
+	}{
+		// 1000 × 3 + 6000 × 0.3 + 1000 × 3.75 + 2000 × 6 + 100 × 15 =
+		// 3000 + 1800 + 3750 + 12000 + 1500 = 22050 µUSD.
+		{"own price", p, "0.02205"},
+		// The 1-hour writes at cache_write: 12000 becomes 7500.
+		{"falls back to cache_write", pricing(t, "3", "15", "0.3", "3.75"), "0.01755"},
+		// Every write at input: 3750 becomes 3000 and 12000 becomes 6000,
+		// so 3000 + 1800 + 3000 + 6000 + 1500 = 15300 µUSD.
+		{"falls back to input", pricing(t, "3", "15", "0.3", ""), "0.0153"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, ok := Cost(want, tt.p)
+			if !ok || c.String() != tt.want {
+				t.Errorf("Cost = %s, %v; want %s", c, ok, tt.want)
+			}
+		})
+	}
+	if sum := want.Add(Tokens{CacheWrite1h: 5}); sum.CacheWrite1h != 2005 {
+		t.Errorf("Add: CacheWrite1h = %d", sum.CacheWrite1h)
+	}
+}

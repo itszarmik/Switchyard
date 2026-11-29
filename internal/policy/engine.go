@@ -51,8 +51,10 @@ type compiled struct {
 	capNano                          int64
 	onUnmet                          string
 	sampleRate                       float64
-	// cache is the policy's cache block with defaults applied.
-	cache config.CachePolicy
+	// cache is the policy's cache block with defaults applied, and
+	// promptCache its prompt_cache block.
+	cache       config.CachePolicy
+	promptCache config.PromptCachePolicy
 	// governance and quality are the policy's rules of each layer, in
 	// order (see config.IsQualityRule).
 	governance, quality []rule
@@ -68,8 +70,10 @@ type rule struct {
 	// when the rule keeps the policy's cap.
 	capNano int64
 	// cache is the rule's set.cache with defaults applied, or nil when the
-	// rule keeps the policy's cache block.
-	cache *config.CachePolicy
+	// rule keeps the policy's cache block; promptCache is the same for
+	// set.prompt_cache.
+	cache       *config.CachePolicy
+	promptCache *config.PromptCachePolicy
 }
 
 // New builds an engine from a configuration. A loaded configuration has
@@ -108,6 +112,7 @@ func New(cfg *config.Config) (*Engine, error) {
 		routingMode:    ModeEnforce,
 		onUnmet:        OnUnmetBestEffort,
 		cache:          config.CachePolicyWithDefaults(config.CachePolicy{}),
+		promptCache:    config.PromptCachePolicyWithDefaults(config.PromptCachePolicy{}),
 	}
 	e.builtin.maxSelectableQuality = e.maxQuality(e.allowed(e.builtin))
 	for i := range cfg.Policies {
@@ -149,6 +154,7 @@ func (e *Engine) compile(p *config.Policy) (*compiled, error) {
 		onUnmet:         cmpOr(p.OnUnmet, OnUnmetBestEffort),
 		sampleRate:      p.Shadow.SampleRate,
 		cache:           config.CachePolicyWithDefaults(p.Cache),
+		promptCache:     config.PromptCachePolicyWithDefaults(p.PromptCache),
 	}
 	if p.Substitution.Mode == "" && p.Substitution.MaxQualityDrop == 0 {
 		// Not loaded through config.Load, which always sets the mode.
@@ -164,6 +170,10 @@ func (e *Engine) compile(p *config.Policy) (*compiled, error) {
 			c := config.CachePolicyWithDefaults(*s)
 			r.cache = &c
 		}
+		if s := p.Rules[i].Set.PromptCache; s != nil {
+			pc := config.PromptCachePolicyWithDefaults(*s)
+			r.promptCache = &pc
+		}
 		refs = append(refs, struct{ what, name string }{"rule " + r.Name + " profile", r.Set.Profile})
 		if !config.IsQualityRule(&r.Match) {
 			c.governance = append(c.governance, r)
@@ -171,7 +181,7 @@ func (e *Engine) compile(p *config.Policy) (*compiled, error) {
 		}
 		s := &r.Set
 		if s.Profile != "" || s.Allow != nil || s.Deny != nil || s.RequireTags != nil || s.Substitution != (config.Substitution{}) ||
-			s.RoutingMode != "" || r.capNano != 0 || s.OnUnmet != "" || s.Cache != nil {
+			s.RoutingMode != "" || r.capNano != 0 || s.OnUnmet != "" || s.Cache != nil || s.PromptCache != nil {
 			return nil, fmt.Errorf("policy %q: rule %s matches on task, difficulty or input size, so it may only set min_quality and prefer", p.ID, r.Name)
 		}
 		c.quality = append(c.quality, r)
@@ -376,6 +386,7 @@ func (e *Engine) resolve(tenant config.Tenant, keyID string, r Request, soft str
 		OnUnmet:               pol.onUnmet,
 		ShadowSampleRate:      pol.sampleRate,
 		Cache:                 pol.cache,
+		PromptCache:           pol.promptCache,
 	}
 	if gov != nil {
 		applyOverride(&eff, gov)
@@ -461,6 +472,9 @@ func applyOverride(eff *Effective, g *rule) {
 	}
 	if g.cache != nil {
 		eff.Cache = *g.cache
+	}
+	if g.promptCache != nil {
+		eff.PromptCache = *g.promptCache
 	}
 }
 

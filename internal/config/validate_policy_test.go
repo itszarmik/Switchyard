@@ -101,11 +101,12 @@ func TestPolicyDefaults(t *testing.T) {
 		"{id: c, baseline_model: m, substitution: {max_quality_drop: 0.1}, rules: [{name: r, set: {min_quality: 0.9}}]}",
 	)), nil, nil).Config()
 	cache := CachePolicyWithDefaults(CachePolicy{})
+	pc := PromptCachePolicyWithDefaults(PromptCachePolicy{})
 	want := []Policy{
-		{ID: "a", BaselineModel: "m", Substitution: Substitution{Mode: "pinned", MaxQualityDrop: 0.05}, RoutingMode: "enforce", OnUnmet: "best_effort", Cache: cache},
-		{ID: "b", BaselineModel: "m", Substitution: Substitution{Mode: "equivalent"}, RoutingMode: "observe", OnUnmet: "reject", Cache: cache},
+		{ID: "a", BaselineModel: "m", Substitution: Substitution{Mode: "pinned", MaxQualityDrop: 0.05}, RoutingMode: "enforce", OnUnmet: "best_effort", Cache: cache, PromptCache: pc},
+		{ID: "b", BaselineModel: "m", Substitution: Substitution{Mode: "equivalent"}, RoutingMode: "observe", OnUnmet: "reject", Cache: cache, PromptCache: pc},
 		{ID: "c", BaselineModel: "m", Substitution: Substitution{Mode: "pinned", MaxQualityDrop: 0.1}, RoutingMode: "enforce", OnUnmet: "best_effort",
-			Rules: []Rule{{Name: "r", Set: PolicyOverride{MinQuality: 0.9}}}, Cache: cache},
+			Rules: []Rule{{Name: "r", Set: PolicyOverride{MinQuality: 0.9}}}, Cache: cache, PromptCache: pc},
 	}
 	if diff := cmp.Diff(want, cfg.Policies); diff != "" {
 		t.Errorf("policies (-want +got):\n%s", diff)

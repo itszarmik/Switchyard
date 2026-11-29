@@ -162,6 +162,7 @@ func applyDefaults(c *Config, explicit func(path string) bool) {
 	applyPolicyDefaults(c.Policies, explicit)
 	applyEvaluationDefaults(&c.Evaluation)
 	applyCacheDefaults(c)
+	applyPromptCacheDefaults(c)
 	applyRateLimitDefaults(c, explicit)
 	applyTracingDefaults(&c.Telemetry.Tracing, explicit)
 }

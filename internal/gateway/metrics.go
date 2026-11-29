@@ -54,13 +54,19 @@ type metrics struct {
 	projectedSavings prometheus.Gauge
 
 	// Response caches (DESIGN §11, §15.2).
-	savingsCache       prometheus.Gauge
-	cacheLookups       *prometheus.CounterVec
-	cacheWrites        *prometheus.CounterVec
-	cacheSimilarity    *prometheus.HistogramVec
-	cacheLookupSeconds *prometheus.HistogramVec
-	cacheCoalesced     prometheus.Counter
-	overheadUncharged  prometheus.Counter
+	savingsCache    prometheus.Gauge
+	cacheLookups    *prometheus.CounterVec
+	cacheWrites     *prometheus.CounterVec
+	cacheSimilarity *prometheus.HistogramVec
+
+	// Prompt caching (DESIGN §11.4, §15.2).
+	affinityLookups       *prometheus.CounterVec
+	affinityLookupSeconds prometheus.Histogram
+	affinityRecords       *prometheus.CounterVec
+	breakpoints           *prometheus.CounterVec
+	cacheLookupSeconds    *prometheus.HistogramVec
+	cacheCoalesced        prometheus.Counter
+	overheadUncharged     prometheus.Counter
 }
 
 // similarityBuckets resolve the semantic similarities around the default
@@ -136,7 +142,7 @@ func newMetrics(reg prometheus.Registerer) (*metrics, error) {
 	}, []string{"provider", "model"})
 	m.tokens = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "switchyard_tokens_total",
-		Help: "Billed tokens, by provider, catalog model and class (input, cached_input, cache_write, output). Input is uncached input; output includes reasoning tokens.",
+		Help: "Billed tokens, by provider, catalog model and class (input, cached_input, cache_write, cache_write_1h, output). Input is uncached input; cache_write is 5-minute writes and cache_write_1h Anthropic's 1-hour writes; output includes reasoning tokens.",
 	}, []string{"provider", "model", "class"})
 	m.savings = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "switchyard_savings_usd_total",
@@ -170,6 +176,23 @@ func newMetrics(reg prometheus.Registerer) (*metrics, error) {
 		Name: "switchyard_cache_overhead_uncharged_total",
 		Help: "Semantic cache embedding costs that could not be charged to the request's budgets, because the budget store failed or a blocking budget was already over its limit. The usage ledger still records them as overhead.",
 	})
+	m.affinityLookups = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "switchyard_prompt_cache_affinity_total",
+		Help: "Prompt-cache affinity lookups of chat requests whose policy has prompt_cache.affinity on, by result (hit: a deployment holds a prefix of the request; miss; error: the store failed or timed out, served as a miss; skipped: the store's circuit is open after failures, served as a miss).",
+	}, []string{"result"})
+	m.affinityRecords = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "switchyard_prompt_cache_records_total",
+		Help: "Asynchronous prompt-cache affinity records after a served response, by result (written; deleted: the provider reported nothing cached for the matched entry; dropped: the write pool was full or the store's circuit open; error: the store failed).",
+	}, []string{"result"})
+	m.affinityLookupSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "switchyard_prompt_cache_lookup_seconds",
+		Help:    "Duration of prompt-cache affinity lookups: one batched read of the store, bounded by prompt_cache.lookup_timeout.",
+		Buckets: lookupBuckets,
+	})
+	m.breakpoints = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "switchyard_prompt_cache_breakpoints_total",
+		Help: "Prompt-cache breakpoints (cache_control markers) sent upstream, by provider and source (client: forwarded from the request; auto: placed by the gateway under prompt_cache.breakpoints auto).",
+	}, []string{"provider", "source"})
 	m.budgetRejections = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "switchyard_budget_rejections_total",
 		Help: "Requests answered 429 budget_exceeded because a blocking budget had no room for their estimated cost.",
@@ -188,7 +211,7 @@ func newMetrics(reg prometheus.Registerer) (*metrics, error) {
 	}, []string{"scope", "kind"})
 	m.routeDecisions = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "switchyard_route_decisions_total",
-		Help: "Served chat and legacy completion requests, by routing profile, the catalog model that served them, and route reason (cheapest_eligible, pinned, preferred, quality_relaxed, latency_relaxed, budget_downgrade, observe, fallback:<kind>).",
+		Help: "Served chat and legacy completion requests, by routing profile, the catalog model that served them, and route reason (cheapest_eligible, pinned, preferred, prefix_affinity, quality_relaxed, latency_relaxed, budget_downgrade, observe, fallback:<kind>).",
 	}, []string{"profile", "served_model", "reason"})
 	m.routeRelaxations = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "switchyard_route_relaxations_total",
@@ -212,6 +235,7 @@ func newMetrics(reg prometheus.Registerer) (*metrics, error) {
 		m.cost, m.tokens, m.savings, m.budgetRejections, m.budgetFallbackSkips, m.budgetStoreErrors, m.budgetNotices,
 		m.routeDecisions, m.routeRelaxations, m.routeDowngrades, m.projectedSavings,
 		m.cacheLookups, m.cacheWrites, m.cacheSimilarity, m.cacheLookupSeconds, m.cacheCoalesced, m.overheadUncharged,
+		m.affinityLookups, m.affinityLookupSeconds, m.affinityRecords, m.breakpoints,
 	}
 	if err := registerAll(reg, collectors); err != nil {
 		return nil, err

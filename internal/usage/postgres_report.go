@@ -80,6 +80,7 @@ var aggregateSQL = strings.Join(append(append([]string{
 	"COALESCE(sum(input_tokens), 0)::bigint",
 	"COALESCE(sum(cached_input_tokens), 0)::bigint",
 	"COALESCE(sum(cache_write_tokens), 0)::bigint",
+	"COALESCE(sum(cache_write_1h_tokens), 0)::bigint",
 	"COALESCE(sum(output_tokens), 0)::bigint",
 	"COALESCE(sum(cost_usd) FILTER (WHERE cost_known), 0)::text",
 	"COALESCE(sum(baseline_cost_usd) FILTER (WHERE cost_known), 0)::text",
@@ -93,9 +94,9 @@ var aggregateSQL = strings.Join(append(append([]string{
 	"COALESCE(sum(cost_usd) FILTER (WHERE cost_known), 0) + COALESCE(sum(overhead_cost_usd), 0) + COALESCE(sum(s_cost), 0) AS sort_cost",
 ), ",\n\t")
 
-// aggregateColumns is the number of columns aggregateSQL selects: 15, the
+// aggregateColumns is the number of columns aggregateSQL selects: 16, the
 // quality columns, and the sort key.
-const aggregateColumns = 15 + qualityColumns + 1
+const aggregateColumns = 16 + qualityColumns + 1
 
 // fromSQL is the FROM clause of a report: the events, each joined to the
 // shadow evaluation and the feedback of its tenant and ID, if any. Both
@@ -297,7 +298,7 @@ func scanAccumulator(row pgx.Row, values []string, a *accumulator) error {
 	}
 	dest = append(dest,
 		&a.requests, &a.errors, &a.unpriced, &a.cacheHits, &a.fallbacks,
-		&a.tokens.Input, &a.tokens.CachedInput, &a.tokens.CacheWrite, &a.tokens.Output,
+		&a.tokens.Input, &a.tokens.CachedInput, &a.tokens.CacheWrite, &a.tokens.CacheWrite1h, &a.tokens.Output,
 		&cost, &baseline, &overhead, &routing, &cache, &projected)
 	for i := range a.cats {
 		c := &a.cats[i]

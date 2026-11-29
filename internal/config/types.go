@@ -48,6 +48,11 @@ type Config struct {
 	// SemanticCache configures the embedding model and lookup budget of
 	// the semantic cache (DESIGN §11.3).
 	SemanticCache SemanticCacheConfig `yaml:"semantic_cache"`
+	// PromptCache holds the gateway-wide settings of the prompt-cache
+	// affinity store (DESIGN §11.4). Whether a request uses affinity or
+	// gets automatic cache breakpoints is set per policy
+	// (Policy.PromptCache).
+	PromptCache PromptCacheConfig `yaml:"prompt_cache"`
 	// RateLimits holds gateway-wide rate-limit settings; the limits
 	// themselves are per tenant and key.
 	RateLimits RateLimits `yaml:"rate_limits"`
@@ -210,6 +215,15 @@ type Provider struct {
 	// Authorization and Cookie can never be forwarded.
 	ForwardHeaders []string         `yaml:"forward_headers"`
 	Timeouts       ProviderTimeouts `yaml:"timeouts"`
+	// ForwardCacheControl, for a type openai provider, forwards clients'
+	// cache_control markers (on messages, content parts, tools and tool
+	// functions) instead of removing them: for an OpenAI-compatible host
+	// that proxies Claude and accepts them, such as OpenRouter. OpenAI
+	// itself rejects unknown members, so they are removed by default.
+	// It means nothing for other provider types (the anthropic adapter
+	// always forwards them, the gemini adapter never does), so setting it
+	// on one is an error. Default false.
+	ForwardCacheControl bool `yaml:"forward_cache_control"`
 }
 
 // ProviderTimeouts bound each upstream call.
@@ -306,8 +320,13 @@ type Pricing struct {
 	// prompt cache (a cache hit).
 	CachedInput Price `yaml:"cached_input"`
 	// CacheWrite is the price of input tokens written to the cache, where
-	// the provider charges one per token.
+	// the provider charges one per token: on Anthropic, a write with the
+	// default 5-minute lifetime.
 	CacheWrite Price `yaml:"cache_write"`
+	// CacheWrite1h is the price of input tokens written to Anthropic's
+	// cache with the 1-hour lifetime (2× input on Anthropic). Unset, such
+	// writes are priced at cache_write, and without that at input.
+	CacheWrite1h Price `yaml:"cache_write_1h"`
 	// Source is the URL the prices were checked against.
 	Source string `yaml:"source"`
 	// Checked is the date the prices were last checked, as YYYY-MM-DD.
@@ -332,8 +351,8 @@ type PriceChange struct {
 	// Required.
 	From string `yaml:"from"`
 	// Input, when set, is the input price from From on; unset keeps the
-	// one in force before the change. Output, CachedInput and CacheWrite
-	// work the same way.
+	// one in force before the change. Output, CachedInput, CacheWrite and
+	// CacheWrite1h work the same way.
 	Input Price `yaml:"input"`
 	// Output, when set, is the output price from From on.
 	Output Price `yaml:"output"`
@@ -341,6 +360,9 @@ type PriceChange struct {
 	CachedInput Price `yaml:"cached_input"`
 	// CacheWrite, when set, is the cache-write price from From on.
 	CacheWrite Price `yaml:"cache_write"`
+	// CacheWrite1h, when set, is the 1-hour cache-write price from From
+	// on.
+	CacheWrite1h Price `yaml:"cache_write_1h"`
 }
 
 // Price is a non-negative decimal amount of USD per million tokens, written
@@ -624,6 +646,71 @@ type Policy struct {
 	// Cache configures the response caches for this policy's chat
 	// requests (DESIGN §11). Both caches are off unless enabled.
 	Cache CachePolicy `yaml:"cache"`
+	// PromptCache configures how this policy's chat requests use the
+	// providers' prompt caches (DESIGN §11.4): cache-aware routing and
+	// automatic Anthropic cache breakpoints.
+	PromptCache PromptCachePolicy `yaml:"prompt_cache"`
+}
+
+// Prompt-cache breakpoint modes and TTLs (PromptCachePolicy).
+const (
+	BreakpointsOff   = "off"
+	BreakpointsAuto  = "auto"
+	PromptCacheTTL5m = "5m"
+	PromptCacheTTL1h = "1h"
+)
+
+// PromptCachePolicy configures how a policy's chat requests use the
+// providers' prompt caches (DESIGN §11.4).
+type PromptCachePolicy struct {
+	// Affinity makes routing cache-aware: a deployment that recently
+	// served the same prompt prefix for the tenant, and whose provider
+	// reported cached or written tokens for it, is estimated with those
+	// tokens at its cached_input price when the request can read them (on
+	// Anthropic, only through a breakpoint), so it keeps the conversation
+	// whenever staying is cheaper. Only hashes, deployment ids and token
+	// counts are stored, never content. Default true.
+	Affinity *bool `yaml:"affinity"`
+	// Breakpoints is off or auto. With auto, a request to an Anthropic
+	// deployment that carries no cache_control markers of its own gets
+	// two: one at the end of the tools and system prompt, one on its last
+	// message block. A write costs 1.25× input (2× for 1h) and pays off
+	// from the first read. Client markers are forwarded to Anthropic
+	// either way. Default off.
+	Breakpoints string `yaml:"breakpoints"`
+	// TTL is 5m or 1h: the lifetime of the automatic markers. 1h writes
+	// are priced at cache_write_1h. Default 5m.
+	TTL string `yaml:"ttl"`
+}
+
+// AffinityOn reports whether affinity is on: Affinity, or true when it is
+// not set.
+func (p PromptCachePolicy) AffinityOn() bool { return p.Affinity == nil || *p.Affinity }
+
+// PromptCacheConfig holds the gateway-wide settings of the prompt-cache
+// affinity store (DESIGN §11.4). The store is the state Redis instance
+// with storage.mode redis, so affinity is shared by replicas, and in
+// memory otherwise.
+type PromptCacheConfig struct {
+	// AffinityTTL is how long an affinity entry lasts after the response
+	// that recorded it, matching the provider's 5-minute cache lifetime;
+	// a request with 1-hour markers records its entries for 1h. Every
+	// record refreshes it. Default 5m.
+	AffinityTTL Duration `yaml:"affinity_ttl"`
+	// Lookback is how many earlier positions of the conversation a request
+	// looks up besides its whole prompt and its tools-and-system prefix.
+	// Positions count the messages that are not system or developer
+	// messages: the previous turn's prompt is 2 back (an answer and a
+	// question), and a tool step adds one assistant message plus one
+	// message per tool result, so a step of 8 parallel calls is 9 back.
+	// Default 8.
+	Lookback int `yaml:"lookback"`
+	// LookupTimeout bounds the affinity lookup; one that takes longer is
+	// a miss, counted as an error. Default 20ms.
+	LookupTimeout Duration `yaml:"lookup_timeout"`
+	// MaxEntries caps the in-memory store (storage.mode memory), which
+	// evicts the least recently used entry. Default 100000.
+	MaxEntries int `yaml:"max_entries"`
 }
 
 // CachePolicy configures the exact and semantic response caches for a
@@ -768,6 +855,9 @@ type PolicyOverride struct {
 	// Cache, when set, replaces the policy's whole cache block (with the
 	// same defaults). Only governance rules may set it.
 	Cache *CachePolicy `yaml:"cache"`
+	// PromptCache, when set, replaces the policy's whole prompt_cache
+	// block (with the same defaults). Only governance rules may set it.
+	PromptCache *PromptCachePolicy `yaml:"prompt_cache"`
 }
 
 // QualityOverride is a measured quality prior for one model and category.

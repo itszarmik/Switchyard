@@ -272,11 +272,13 @@ func (r *record) done() {
 // fallback, when one happened. deadline_ms is the request's deadline once
 // known.
 //
-// prompt_tokens and completion_tokens are the usage the upstream reported.
-// They are 0 when the upstream never accepted the request (it was rejected
-// before or by the upstream), and omitted when the upstream served it but
-// reported no usage, for example a stream from a deployment without
-// stream_usage: the count is then unknown, not zero.
+// prompt_tokens and completion_tokens are the usage the upstream
+// reported, and cached_tokens and cache_write_tokens the prompt tokens it
+// reported as read from and written to its prompt cache. They are 0 when
+// the upstream never accepted the request (it was rejected before or by
+// the upstream), and omitted when the upstream served it but reported no
+// usage, for example a stream from a deployment without stream_usage: the
+// count is then unknown, not zero.
 //
 // Before that it settles the request's budget admission and records its
 // usage event and cost metrics (see settle and recordUsage); cost_usd is
@@ -288,6 +290,7 @@ func (r *record) finish() {
 		_, span := tracing.Start(r.ctx, tracing.SpanUsageRecord)
 		r.recordUsage(latency)
 		span.End()
+		r.recordAffinity()
 		r.offerShadow()
 	}
 	r.annotateSpan()
@@ -334,11 +337,18 @@ func (r *record) finish() {
 	}
 	switch {
 	case r.usage != nil:
+		var cached, written int64
+		if pd := r.usage.PromptTokensDetails; pd != nil {
+			cached, written = pd.CachedTokens, pd.CacheWriteTokens
+		}
 		attrs = append(attrs,
 			slog.Int64("prompt_tokens", r.usage.PromptTokens),
-			slog.Int64("completion_tokens", r.usage.CompletionTokens))
+			slog.Int64("completion_tokens", r.usage.CompletionTokens),
+			slog.Int64("cached_tokens", cached),
+			slog.Int64("cache_write_tokens", written))
 	case !r.served:
-		attrs = append(attrs, slog.Int64("prompt_tokens", 0), slog.Int64("completion_tokens", 0))
+		attrs = append(attrs, slog.Int64("prompt_tokens", 0), slog.Int64("completion_tokens", 0),
+			slog.Int64("cached_tokens", 0), slog.Int64("cache_write_tokens", 0))
 	}
 	if a := r.account(); (r.served || r.cache.entry != nil) && a.costKnown {
 		attrs = append(attrs, slog.String("cost_usd", a.cost.String()))
@@ -397,7 +407,7 @@ func (r *record) annotateSpan() {
 		ga.ResponseModel = r.cache.entry.Model
 	}
 	if r.served || r.cache.entry != nil {
-		ga.InputTokens = a.tokens.Input + a.tokens.CachedInput + a.tokens.CacheWrite
+		ga.InputTokens = a.tokens.Input + a.tokens.CachedInput + a.tokens.CacheWrite + a.tokens.CacheWrite1h
 		ga.OutputTokens = a.tokens.Output
 	}
 	tracing.SetGenAI(span, ga)
@@ -407,7 +417,10 @@ func (r *record) annotateSpan() {
 // served decision in route_decisions_total: policy, matched_rule and
 // matched_quality_rule (when set), profile, routing_mode, the assessment's category and difficulty, quality_bar,
 // served_q (the served deployment's q̂), relaxed (the relaxed soft checks,
-// comma-separated) and, in observe mode, shadow_deployment.
+// comma-separated), in observe mode shadow_deployment, and prompt_cache,
+// the prompt-cache affinity lookup's result (hit, miss or error; omitted
+// when the policy has affinity off), with prompt_cache_tokens, the
+// tokens recorded for the match, on a hit.
 func (r *record) routeAttrs(attrs []slog.Attr) []slog.Attr {
 	rt := r.route
 	exp := &rt.served.Explanation
@@ -445,6 +458,12 @@ func (r *record) routeAttrs(attrs []slog.Attr) []slog.Attr {
 	}
 	if rt.shadow != nil {
 		attrs = append(attrs, slog.String("shadow_deployment", rt.shadow.ID))
+	}
+	if rt.pc.result != "" {
+		attrs = append(attrs, slog.String("prompt_cache", rt.pc.result))
+		if m := rt.pc.match; m != nil {
+			attrs = append(attrs, slog.Int64("prompt_cache_tokens", m.Entry.Tokens))
+		}
 	}
 	return attrs
 }

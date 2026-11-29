@@ -185,10 +185,29 @@ func (g *snapshot) readTags(ex Exchange, rec *record) bool {
 // rounded up: its estimated input and output tokens (output at max_tokens
 // when the request sets it) at d's prices. It is 0 when d's prices are
 // unknown.
+//
+// On a deployment where the request carries cache breakpoints (see
+// promptState.sendsMarkers: the client's, forwarded to every Anthropic
+// deployment, or automatic ones), the input is priced as cache writes, which cost more than
+// input, so that admission stays pessimistic: a cache read could only
+// lower the bill.
 func (g *snapshot) estimate(rec *record, d *catalog.Deployment) int64 {
-	c, ok := usage.CostFor(d.Model.Type, usage.Tokens{Input: rec.estIn(d.Model), Output: rec.estOut}, d.Prices)
+	t := usage.Tokens{Input: rec.estIn(d.Model), Output: rec.estOut}
+	c, ok := usage.CostFor(d.Model.Type, t, d.Prices)
 	if !ok {
 		return 0
+	}
+	if rt := rec.route; rt != nil && rt.pc.sendsMarkers(d) {
+		// All input written, unless writes cost less than input there:
+		// the larger, as the router's pessimistic estimate prices it.
+		w := t
+		w.Input, w.CacheWrite = 0, t.Input
+		if rt.pc.hour {
+			w.CacheWrite, w.CacheWrite1h = 0, t.Input
+		}
+		if cw, ok := usage.CostFor(d.Model.Type, w, d.Prices); ok && cw.Cmp(c) > 0 {
+			c = cw
+		}
 	}
 	return c.MicroUSDCeil()
 }
@@ -580,7 +599,7 @@ func addTokens(c *prometheus.CounterVec, d *catalog.Deployment, t usage.Tokens) 
 	for _, class := range [...]struct {
 		name string
 		n    int64
-	}{{"input", t.Input}, {"cached_input", t.CachedInput}, {"cache_write", t.CacheWrite}, {"output", t.Output}} {
+	}{{"input", t.Input}, {"cached_input", t.CachedInput}, {"cache_write", t.CacheWrite}, {"cache_write_1h", t.CacheWrite1h}, {"output", t.Output}} {
 		if class.n > 0 {
 			c.WithLabelValues(d.Provider, d.Model.ID, class.name).Add(float64(class.n))
 		}

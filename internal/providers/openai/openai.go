@@ -104,6 +104,8 @@ type Adapter struct {
 	client      *http.Client
 	dialer      *net.Dialer // bounds connection setup by the connect timeout
 	userAgent   string
+	// forwardCacheControl is the provider's forward_cache_control.
+	forwardCacheControl bool
 }
 
 var (
@@ -147,12 +149,13 @@ func New(p config.Provider, o providers.Options) (*Adapter, error) {
 	}
 
 	return &Adapter{
-		id:          p.ID,
-		endpoint:    endpoint,
-		completions: completions,
-		embeddings:  embeddings,
-		apiKey:      p.APIKey.Value(),
-		forward:     forward,
+		id:                  p.ID,
+		endpoint:            endpoint,
+		completions:         completions,
+		embeddings:          embeddings,
+		apiKey:              p.APIKey.Value(),
+		forward:             forward,
+		forwardCacheControl: p.ForwardCacheControl,
 		timeouts: timeouts{
 			firstToken: p.Timeouts.FirstToken.Std(),
 			idle:       p.Timeouts.Idle.Std(),
@@ -176,15 +179,17 @@ func (a *Adapter) CloseIdleConnections() { a.client.CloseIdleConnections() }
 
 // Chat implements providers.Adapter. total bounds the whole call
 // including the body; first_token does not apply (see post). Tool-call ids
-// longer than OpenAI accepts are shortened (see withShortToolCallIDs).
+// longer than OpenAI accepts are shortened (see withShortToolCallIDs), and
+// cache_control markers removed unless the provider sets
+// forward_cache_control (see withoutCacheControl).
 func (a *Adapter) Chat(ctx context.Context, req *providers.Request) (*providers.Response, error) {
-	return a.post(ctx, a.endpoint, withShortToolCallIDs(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header, maxResponseBytes)
+	return a.post(ctx, a.endpoint, a.outgoing(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header, maxResponseBytes)
 }
 
 // ChatStream implements providers.Adapter. first_token bounds the wait for
 // the first event, idle each gap between events, and total the whole call.
 func (a *Adapter) ChatStream(ctx context.Context, req *providers.Request) (providers.Stream, error) {
-	return a.stream(ctx, a.endpoint, withShortToolCallIDs(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header)
+	return a.stream(ctx, a.endpoint, a.outgoing(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header)
 }
 
 // Completion implements providers.Completer: POST {base_url}/completions,

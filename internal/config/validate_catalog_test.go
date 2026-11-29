@@ -517,7 +517,7 @@ func TestPriceChangeValidation(t *testing.T) {
 			[]want{errAt(cp+"[1].from", `got "nope"`)}},
 
 		// prices
-		{"sets nothing", changesYAML(`{from: 2026-12-01}`), []want{at(errAt(cp+"[0]", "sets no price; give at least one of input, output, cached_input and cache_write"), 18)}},
+		{"sets nothing", changesYAML(`{from: 2026-12-01}`), []want{at(errAt(cp+"[0]", "sets no price; give at least one of input, output, cached_input, cache_write and cache_write_1h"), 18)}},
 		{"null prices set nothing", changesYAML(`{from: 2026-12-01, input: null}`), []want{errAt(cp+"[0]", "sets no price")}},
 		{"negative price", changesYAML(`{from: 2026-12-01, input: -4}`), []want{at(errAt(cp+"[0].input", "must not be negative"), 18)}},
 		{"price with an exponent", changesYAML(`{from: 2026-12-01, output: 2e1}`), []want{errAt(cp+"[0].output", "without an exponent")}},

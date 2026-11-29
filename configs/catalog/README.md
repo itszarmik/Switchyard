@@ -25,13 +25,13 @@ Re-check prices at least every 90 days. `switchyard catalog lint` reports older 
 
 - Prices are USD per 1M tokens, written as strings so the decimal text stays exact.
 - `cached_input` is the cache-hit price. `cache_write` is the per-token cache-write price:
-  - Anthropic: the 5-minute write.
+  - Anthropic: the 5-minute write (1.25x input). Its 1-hour write is `cache_write_1h` (2x input), from the same pricing page, rechecked on 2026-11-29 with the other Claude prices. The gateway bills a 1-hour write at `cache_write_1h` when Anthropic reports it (`usage.cache_creation.ephemeral_1h_input_tokens`): from a client's `"ttl": "1h"` marker or from a policy's `prompt_cache: {breakpoints: auto, ttl: 1h}`. Without the price such writes would be billed at `cache_write`, and `config validate` warns about a policy that places 1-hour markers on a deployment without it.
   - OpenAI GPT-6: the default 30-minute write (1.25x input).
   - Gemini: not set, because Gemini charges storage per token-hour, not per token written.
 - Only one price tier fits the schema, so each entry uses the default tier. These tiers are left out:
   - OpenAI GPT-6 prompts over 272K input tokens cost 2x for input and cache, and 1.5x for output.
   - Claude Haiku 5.5 prompts over 100,000 tokens cost 0.50 input and 2.50 output.
-  - Batch, flex and fast/priority tiers, regional uplifts, and Anthropic's 1-hour cache writes.
+  - Batch, flex and fast/priority tiers, and regional uplifts.
 
 ## Dated price changes
 
@@ -51,7 +51,7 @@ pricing:
       cached_input: "0.20"
 ```
 
-- **Format.** Each change has a `from` and at least one of `input`, `output`, `cached_input` and `cache_write`. Changes are listed in strictly increasing `from` order.
+- **Format.** Each change has a `from` and at least one of `input`, `output`, `cached_input`, `cache_write` and `cache_write_1h`. Changes are listed in strictly increasing `from` order.
 - **Inheritance.** A change replaces the prices it gives. A price it leaves out keeps its value from before the change: the base prices, or the earlier changes'.
 - **Time zone.** `from` is a date, `YYYY-MM-DD`, which means 00:00 UTC, or an RFC 3339 timestamp with an offset, such as `2026-12-01T00:00:00-08:00`, for a provider that names a time zone. Google names none for its changes, so they take effect at 00:00 UTC: if Google switches later in the day, the gateway overstates cost for those hours, which is the safer error for budgets.
 - **When it applies.** Prices are resolved when the gateway builds its snapshot: at startup, on each reload, and at each change's time, without a reload (a timer wakes the gateway then; a check once a minute retries a failed switch). Costs in the usage ledger, budget spend, routing and cost caps all switch then; requests in flight finish at the prices they started with. `switchyard route explain` and `switchyard eval` use the prices in force when they run.

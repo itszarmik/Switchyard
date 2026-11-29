@@ -107,9 +107,25 @@ type Deployment struct {
 	// QualityOffset adjusts the model's quality priors for this
 	// deployment, in [-1, 1] (DESIGN §10.2).
 	QualityOffset float64
+	// ForwardCacheControl is the provider's forward_cache_control: a type
+	// openai provider that forwards clients' cache_control markers (see
+	// CachesAtBreakpoints).
+	ForwardCacheControl bool
 	// ProviderMaxConcurrency is the provider's max_concurrency, 0 for
 	// unlimited.
 	ProviderMaxConcurrency int
+}
+
+// CachesAtBreakpoints reports whether requests to d reach a prompt cache
+// that writes and reads only at cache_control breakpoints (DESIGN §11.4):
+// an anthropic provider, or a type openai provider with
+// forward_cache_control (an OpenAI-compatible host proxying Claude). Such
+// a deployment is discounted only through a breakpoint, priced as a cache
+// write where breakpoints go, and recorded only at breakpoint positions;
+// every other one caches prefixes implicitly. It is the one test for this
+// in the router and the gateway.
+func (d *Deployment) CachesAtBreakpoints() bool {
+	return d.ProviderType == "anthropic" || d.ProviderType == "openai" && d.ForwardCacheControl
 }
 
 // LatencyHint is an operator's latency estimate. Zero values are unknown.
@@ -120,7 +136,7 @@ type LatencyHint struct {
 
 // Pricing is in USD per million tokens.
 type Pricing struct {
-	Input, Output, CachedInput, CacheWrite float64
+	Input, Output, CachedInput, CacheWrite, CacheWrite1h float64
 	// Known reports whether the prices routing needs are set: input and
 	// output for a chat model, input for an embedding model. A zero price
 	// that is set is known.
@@ -247,11 +263,12 @@ func NewAt(cfg *config.Config, t time.Time) (*Catalog, error) {
 				Capabilities:  m.Capabilities,
 				Tags:          mergeTags(p.Tags, cd.Tags),
 				Pricing: Pricing{
-					Input:       prices.Input.Float64(),
-					Output:      prices.Output.Float64(),
-					CachedInput: prices.CachedInput.Float64(),
-					CacheWrite:  prices.CacheWrite.Float64(),
-					Known:       config.PricingKnown(m.Type, prices),
+					Input:        prices.Input.Float64(),
+					Output:       prices.Output.Float64(),
+					CachedInput:  prices.CachedInput.Float64(),
+					CacheWrite:   prices.CacheWrite.Float64(),
+					CacheWrite1h: prices.CacheWrite1h.Float64(),
+					Known:        config.PricingKnown(m.Type, prices),
 				},
 				Prices: prices,
 				LatencyHint: LatencyHint{
@@ -260,6 +277,7 @@ func NewAt(cfg *config.Config, t time.Time) (*Catalog, error) {
 				},
 				QualityOffset:          cd.QualityOffset,
 				ProviderMaxConcurrency: p.MaxConcurrency,
+				ForwardCacheControl:    p.ForwardCacheControl,
 			}
 			if cd.Capabilities != nil {
 				d.Capabilities = capabilitySet(cd.Capabilities)

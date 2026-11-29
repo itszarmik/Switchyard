@@ -69,6 +69,11 @@ type Usage struct {
 	OutputTokens             int
 	CacheCreationInputTokens int
 	CacheReadInputTokens     int
+	// CacheCreation5m and CacheCreation1h, when either is set, are sent
+	// as the cache_creation object's ephemeral_5m_input_tokens and
+	// ephemeral_1h_input_tokens; they should add up to
+	// CacheCreationInputTokens.
+	CacheCreation5m, CacheCreation1h int
 }
 
 // Behavior scripts how the fake answers. The zero value answers
@@ -134,6 +139,11 @@ type Options struct {
 	APIKey string
 	// DisableRecording turns request recording off, for load tests.
 	DisableRecording bool
+	// Cache, when set, turns on the prompt-cache simulation (see
+	// CacheOptions): the usage of every canned answer then reports the
+	// cache reads and writes its cache_control markers cause. Off, the
+	// fake ignores markers and reports no cache tokens unless scripted.
+	Cache *CacheOptions
 }
 
 // record is the mutable state behind a Request. Its req is guarded by
@@ -152,6 +162,9 @@ type Server struct {
 	closeOnce sync.Once
 	seq       atomic.Uint64
 
+	// cache is the prompt-cache simulation, or nil.
+	cache *promptCache
+
 	mu       sync.Mutex
 	behavior Behavior
 	queue    []Behavior // per-request behaviors, see Sequence
@@ -167,6 +180,9 @@ func New(opts Options) *Server {
 		changed: make(chan struct{}),
 	}
 	s.opts.Models = append([]string(nil), opts.Models...)
+	if opts.Cache != nil {
+		s.cache = newPromptCache(*opts.Cache)
+	}
 	s.ts = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	return s
 }
@@ -213,13 +229,16 @@ func (s *Server) Sequence(bs ...Behavior) {
 }
 
 // Reset restores the default behavior, drops any sequence and forgets the
-// recorded requests.
+// recorded requests and the simulated cache's entries.
 func (s *Server) Reset() {
 	s.mu.Lock()
 	s.queue = nil
 	s.behavior = Behavior{}
 	s.records = nil
 	s.mu.Unlock()
+	if s.cache != nil {
+		s.cache.reset()
+	}
 }
 
 // Requests returns a snapshot of the recorded requests, oldest first.
@@ -425,6 +444,15 @@ func (s *Server) messages(ctx context.Context, out *responder, body []byte) {
 		out.error(http.StatusNotFound, typeNotFound, "model: "+req.model)
 		return
 	}
+	var cached *cacheUsage
+	if s.cache != nil && b.Replay == nil {
+		u, aerr := s.cache.simulate(body)
+		if aerr != nil {
+			out.error(aerr.status, aerr.typ, aerr.message)
+			return
+		}
+		cached = &u
+	}
 	if b.Replay != nil {
 		ct := "application/json"
 		if req.stream {
@@ -437,6 +465,12 @@ func (s *Server) messages(ctx context.Context, out *responder, body []byte) {
 	}
 
 	p := newPlan(req, strings.TrimPrefix(out.requestID, "req_fake_"), b)
+	if cached != nil && b.Usage == nil {
+		p.usage.InputTokens, p.usage.CacheReadInputTokens = cached.input, cached.read
+		p.usage.CacheCreationInputTokens = cached.write5m + cached.write1h
+		p.usage.CacheCreation5m, p.usage.CacheCreation1h = cached.write5m, cached.write1h
+		p.split = true
+	}
 	if req.stream {
 		s.stream(ctx, out, b, p)
 		return

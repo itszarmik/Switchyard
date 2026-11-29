@@ -445,6 +445,21 @@ policies:
       #   # The longest last user message compared, in characters.
       #   # Default 2000.
       #   max_chars: 2000
+    # Provider prompt caching (DESIGN §11.4). Only a governance rule's
+    # set.prompt_cache can change it, replacing the whole block.
+    prompt_cache:
+      # Cache-aware routing: a deployment whose provider reported caching
+      # this conversation's prefix is estimated with those tokens at its
+      # cached_input price, so the conversation stays there while staying
+      # is cheaper. Only hashes and token counts are stored. Default true.
+      affinity: true
+      # Automatic Claude breakpoints on requests without cache_control of
+      # their own. A write costs 1.25x input and pays off from the first
+      # read, so it suits multi-turn and agent traffic. Default off.
+      breakpoints: auto
+      # The automatic markers' lifetime, 5m or 1h (2x input, priced at
+      # cache_write_1h). Default 5m.
+      ttl: 5m
   # Onboarding: route nothing, measure what routing would save. Concrete
   # model names may be served by an equivalent model once enforced.
   - id: observe

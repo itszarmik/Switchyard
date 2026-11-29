@@ -155,6 +155,7 @@ func chatRoute(ex Exchange, rec *record, req *schema.ChatRequest, size int) rout
 		size: size, images: images, inline: inline,
 		maxTokens: maxTokens, hasMax: hasMax, outputs: chatOutputs(req),
 		required: req.RequiredCapabilities(), stream: req.Stream(),
+		promptCache: true,
 	}
 }
 
@@ -174,6 +175,10 @@ func (g *snapshot) chatTry(ex Exchange, rec *record, req *schema.ChatRequest, co
 			Chat: r, UpstreamModel: d.UpstreamModel, Header: ex.Header(),
 			MaxOutputTokens: d.Model.MaxOutputTokens, Capabilities: d.Capabilities,
 			NoStreamUsage: !d.Capabilities.Has(schema.CapStreamUsage),
+			Breakpoints:   g.breakpointCounter(d.Provider),
+		}
+		if rec.route != nil {
+			preq.PromptCache = promptCacheOptions(rec.route.eff.PromptCache, d)
 		}
 		if r.Stream() {
 			return g.streamAttempt(ctx, ex, rec, info, r.IncludeUsage(), conv, func(ctx context.Context) (providers.Stream, error) {

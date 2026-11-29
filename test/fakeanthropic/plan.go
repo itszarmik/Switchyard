@@ -309,6 +309,9 @@ type plan struct {
 	stopReason   string
 	stopSequence *string
 	usage        Usage
+	// split sends the cache_creation object even when both its counts
+	// are 0, as the API does (the cache simulation).
+	split bool
 }
 
 type blockPlan struct {
@@ -399,10 +402,16 @@ func splitBytes(s string, n int) []string {
 // Wire types, in the API's field order.
 
 type wireUsage struct {
-	InputTokens              int  `json:"input_tokens"`
-	CacheCreationInputTokens *int `json:"cache_creation_input_tokens,omitempty"`
-	CacheReadInputTokens     *int `json:"cache_read_input_tokens,omitempty"`
-	OutputTokens             int  `json:"output_tokens"`
+	InputTokens              int                `json:"input_tokens"`
+	CacheCreationInputTokens *int               `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     *int               `json:"cache_read_input_tokens,omitempty"`
+	CacheCreation            *wireCacheCreation `json:"cache_creation,omitempty"`
+	OutputTokens             int                `json:"output_tokens"`
+}
+
+type wireCacheCreation struct {
+	Ephemeral5m int `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h int `json:"ephemeral_1h_input_tokens"`
 }
 
 type wireBlock struct {
@@ -428,6 +437,9 @@ func (p *plan) wireUsage(output int) wireUsage {
 	u := wireUsage{InputTokens: p.usage.InputTokens, OutputTokens: output}
 	cw, cr := p.usage.CacheCreationInputTokens, p.usage.CacheReadInputTokens
 	u.CacheCreationInputTokens, u.CacheReadInputTokens = &cw, &cr
+	if p.split || p.usage.CacheCreation5m > 0 || p.usage.CacheCreation1h > 0 {
+		u.CacheCreation = &wireCacheCreation{Ephemeral5m: p.usage.CacheCreation5m, Ephemeral1h: p.usage.CacheCreation1h}
+	}
 	return u
 }
 

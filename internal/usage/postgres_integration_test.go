@@ -21,6 +21,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
+
+	"switchyard/internal/config"
 )
 
 // These tests need a real Postgres, at SWITCHYARD_TEST_POSTGRES_DSN in URL
@@ -650,7 +652,7 @@ func TestPostgresReportsDoNotStarveWriter(t *testing.T) {
 		SELECT 'seed-'||g, $1::timestamptz + (g % 86400) * interval '1 second', 'attacker', 'k', 'chat', 'm'||(g % 1000), '', 'd', 'p',
 		false, 200, 1, '', '', 'miss', 10, 0, 0, 10, true, false, 0.000001, true, '{}', 'm', 0.000001, 0, 1, 1,
 		jsonb_build_object('a', (g % 50000)::text, 'b', (g % 7)::text), 'v',
-		'balanced', 'observe', 'm@p', 0.0000005, true, 'coding'
+		'balanced', 'observe', 'm@p', 0.0000005, true, 'coding', 0
 		FROM generate_series(1, 300000) g`, month); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -811,5 +813,71 @@ func TestPostgresMigration0003KeepsOldRows(t *testing.T) {
 	}
 	if r.Totals.Requests != 1 || r.Totals.Quality != nil || len(r.Groups) != 1 || r.Groups[0].Key[GroupByCategory] != "" {
 		t.Errorf("report of the old row = %+v", r)
+	}
+}
+
+// TestPostgresCacheWrite1h: 1-hour cache writes are written to their own
+// column, with the cache_write_1h price in the pricing snapshot, and
+// summed by reports apart from the other writes; rows written before
+// migration 0004 read as none, and the migration is safe to run again.
+func TestPostgresCacheWrite1h(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	ctx := context.Background()
+	ms, err := loadMigrations(migrationFiles, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) < 4 || ms[3].version != 4 {
+		t.Fatalf("migrations = %v, want 0001 to 0004", ms)
+	}
+	if _, err := migrate(ctx, db.admin, ms[:3]); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"CREATE TABLE usage_events_p202611 PARTITION OF usage_events FOR VALUES FROM ('2026-11-01T00:00:00Z') TO ('2026-12-01T00:00:00Z')",
+		`INSERT INTO usage_events (id, ts, tenant, key_id, endpoint, requested_model, alias, deployment, provider, stream, status,
+			attempts, fallback_reason, route_reason, cache_status, input_tokens, cached_input_tokens, cache_write_tokens,
+			output_tokens, usage_known, usage_estimated, cost_usd, cost_known, pricing, baseline_model, baseline_cost_usd,
+			overhead_cost_usd, latency_ms, ttft_ms, tags, config_version)
+		VALUES ('old', '2026-11-05T12:00:00Z', 'acme', 'k1', '/v1/chat/completions', 'gpt', '', 'gpt@openai', 'openai', false, 200,
+			1, '', 'cheapest_eligible', 'miss', 10, 0, 7, 5, true, false, 0.25, true, '{}', 'gpt', 0.5, 0, 1, 1, '{}', 'v1')`,
+	} {
+		if _, err := db.admin.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := migrate(ctx, db.admin, ms); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.admin.Exec(ctx, ms[3].sql); err != nil {
+		t.Errorf("re-running 0004: %v", err)
+	}
+	l := openLedger(t, db.dsn, PostgresOptions{FlushInterval: 10 * time.Millisecond})
+	ts := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	p := config.Pricing{Input: mustPrice(t, "3"), Output: mustPrice(t, "15"), CacheWrite: mustPrice(t, "3.75"), CacheWrite1h: mustPrice(t, "6")}
+	l.Record(&Event{
+		ID: "new", Time: ts, Tenant: "acme", KeyID: "k1", Endpoint: "/v1/chat/completions", Deployment: "c@anthropic",
+		Status: 200, Attempts: 1, CacheStatus: CacheStatusMiss, UsageKnown: true, CostKnown: true, Cost: mustMoney(t, "0.01"),
+		Tokens: Tokens{Input: 100, CacheWrite: 200, CacheWrite1h: 1000, Output: 50}, Pricing: p,
+	})
+	closeLedger(t, l)
+
+	var w5, w1h int64
+	var pricing string
+	if err := db.admin.QueryRow(ctx, "SELECT cache_write_tokens, cache_write_1h_tokens, pricing::text FROM usage_events WHERE id = 'new'").Scan(&w5, &w1h, &pricing); err != nil {
+		t.Fatal(err)
+	}
+	if w5 != 200 || w1h != 1000 || !strings.Contains(pricing, `"cache_write_1h": "6"`) {
+		t.Errorf("row = cache_write %d, cache_write_1h %d, pricing %s", w5, w1h, pricing)
+	}
+	pg := openLedger(t, db.dsn, PostgresOptions{})
+	defer closeLedger(t, pg)
+	r, err := pg.Report(ctx, Query{Tenant: "acme", From: ts.Add(-time.Hour), To: ts.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Totals.Tokens; got.CacheWrite != 207 || got.CacheWrite1h != 1000 {
+		t.Errorf("report tokens = %+v, want cache_write 207 and cache_write_1h 1000", got)
 	}
 }

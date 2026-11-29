@@ -11,7 +11,8 @@
 #     ranks that deployment last.
 #   - cached_input is the provider's cache-read (cache hit) price.
 #     cache_write is the price of writing tokens to the cache, set only
-#     where the provider charges one per token.
+#     where the provider charges one per token; cache_write_1h is
+#     Anthropic's price for its 1-hour cache lifetime.
 #   - pricing.changes lists announced price changes. From its `from` date
 #     (00:00 UTC, unless an RFC 3339 timestamp names a time zone) a change
 #     replaces the prices it gives; the others stay. Once a change is in
@@ -163,8 +164,10 @@ models:
   # reject non-default values, so the gateway removes both parameters
   # before forwarding.
   #
-  # cache_write is the 5-minute cache write price (1-hour writes cost more
-  # and are not modelled).
+  # cache_write is the 5-minute cache write price (1.25x input) and
+  # cache_write_1h the 1-hour one (2x input), which the gateway's 1-hour
+  # breakpoints (prompt_cache.ttl: 1h) and clients' "ttl": "1h" markers
+  # are billed at. Both rechecked on 2026-11-29.
 
   - id: claude-fable-5-2
     context_window: 1000000
@@ -181,8 +184,9 @@ models:
           output: "40.00"
           cached_input: "0.20"
           cache_write: "10.00"
+          cache_write_1h: "16.00"
           source: https://platform.claude.com/docs/en/about-claude/pricing
-          checked: "2026-11-11"
+          checked: "2026-11-29"
 
   - id: claude-opus-5-5
     context_window: 1000000
@@ -197,8 +201,9 @@ models:
           output: "20.00"
           cached_input: "0.20"
           cache_write: "5.00"
+          cache_write_1h: "8.00"
           source: https://platform.claude.com/docs/en/about-claude/pricing
-          checked: "2026-11-11"
+          checked: "2026-11-29"
 
   - id: claude-sonnet-5-5
     context_window: 1000000
@@ -213,8 +218,9 @@ models:
           output: "10.00"
           cached_input: "0.10"
           cache_write: "2.50"
+          cache_write_1h: "4.00"
           source: https://platform.claude.com/docs/en/about-claude/pricing
-          checked: "2026-11-11"
+          checked: "2026-11-29"
 
   - id: claude-haiku-5-5
     context_window: 1000000
@@ -226,14 +232,15 @@ models:
         upstream_model: claude-haiku-5-5
         # Prompts up to 100,000 tokens. A request whose prompt is over
         # 100,000 tokens is billed at input 0.50, 5m cache write 0.625,
-        # cache hit 0.05 and output 2.50 instead.
+        # 1h cache write 1.00, cache hit 0.05 and output 2.50 instead.
         pricing:
           input: "0.10"
           output: "0.50"
           cached_input: "0.01"
           cache_write: "0.125"
+          cache_write_1h: "0.20"
           source: https://platform.claude.com/docs/en/about-claude/pricing
-          checked: "2026-11-11"
+          checked: "2026-11-29"
 
   # ---------------------------------------------------------------- Google
   # Gemini through Google's native generateContent API (provider type

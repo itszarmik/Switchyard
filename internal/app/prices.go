@@ -260,10 +260,11 @@ func livePrices(gw *gateway.Gateway, dep *catalog.Deployment) func() config.Pric
 	}
 }
 
-// samePrices reports whether a and b have the same four prices.
+// samePrices reports whether a and b have the same five prices.
 func samePrices(a, b config.Pricing) bool {
 	return a.Input.Equal(b.Input) && a.Output.Equal(b.Output) &&
-		a.CachedInput.Equal(b.CachedInput) && a.CacheWrite.Equal(b.CacheWrite)
+		a.CachedInput.Equal(b.CachedInput) && a.CacheWrite.Equal(b.CacheWrite) &&
+		a.CacheWrite1h.Equal(b.CacheWrite1h)
 }
 
 // priceDiff describes the prices that differ between a and b, such as
@@ -276,6 +277,7 @@ func priceDiff(a, b config.Pricing) string {
 	}{
 		{"input", a.Input, b.Input}, {"output", a.Output, b.Output},
 		{"cached_input", a.CachedInput, b.CachedInput}, {"cache_write", a.CacheWrite, b.CacheWrite},
+		{"cache_write_1h", a.CacheWrite1h, b.CacheWrite1h},
 	} {
 		if !f.a.Equal(f.b) {
 			parts = append(parts, f.name+" "+priceText(f.a)+" -> "+priceText(f.b))

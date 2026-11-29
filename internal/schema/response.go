@@ -22,6 +22,11 @@ type PromptTokensDetails struct {
 	// some providers bill at a different rate (OpenAI reports this field;
 	// the Anthropic adapter fills it from cache_creation_input_tokens).
 	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
+	// CacheWrite1hTokens is the part of CacheWriteTokens written with the
+	// 1-hour cache lifetime (the Anthropic adapter fills it from
+	// cache_creation.ephemeral_1h_input_tokens), billed at
+	// cache_write_1h.
+	CacheWrite1hTokens int64 `json:"cache_write_1h_tokens,omitempty"`
 }
 
 // CompletionTokensDetails breaks down the completion tokens.

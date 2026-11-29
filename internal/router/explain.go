@@ -32,6 +32,9 @@ type Explanation struct {
 	// input is at the requested model's token_ratio, or 1 for auto; each
 	// candidate's cost uses its own model's.
 	Estimates Estimates `json:"estimates"`
+	// PromptCache is the request's prompt-cache affinity match, or nil
+	// (omitted) when it had none or affinity is off (DESIGN §11.4).
+	PromptCache *PromptCacheInfo `json:"prompt_cache,omitempty"`
 	// QualityBar is the bar every eligible candidate's q̂ met, before any
 	// relaxation: the profile's min_quality as adjusted by rules and
 	// headers in auto mode; in equivalent mode the requested model's q̂
@@ -67,6 +70,17 @@ type Estimates struct {
 	OutputTokens int64 `json:"output_tokens"`
 }
 
+// PromptCacheInfo explains a prompt-cache affinity match: which position
+// of the request's prefix chain matched (prompt: the whole prompt; turn:
+// an earlier turn of the conversation; prefix: the tools and system
+// messages), the deployment that served it and the cached plus written
+// tokens its provider reported. It never holds content.
+type PromptCacheInfo struct {
+	Match      string `json:"match"`
+	Deployment string `json:"deployment"`
+	Tokens     int64  `json:"tokens"`
+}
+
 // CandidateInfo explains one candidate deployment.
 type CandidateInfo struct {
 	// Deployment is the deployment ID, model@provider.
@@ -77,6 +91,10 @@ type CandidateInfo struct {
 	Q float64 `json:"q"`
 	// EstCostUSD is the estimated cost, or "" when pricing is unknown.
 	EstCostUSD string `json:"est_cost_usd,omitempty"`
+	// EstCachedTokens is the input tokens the estimate takes as read
+	// from the provider's cache, at cached_input; 0 (omitted) for every
+	// candidate but the affinity match.
+	EstCachedTokens int64 `json:"est_cached_tokens,omitempty"`
 	// EstTTFTMs is the estimated time to first token in milliseconds.
 	EstTTFTMs int64 `json:"est_ttft_ms"`
 	// Tier is the index of the first policy prefer glob that matches the
@@ -90,8 +108,9 @@ type CandidateInfo struct {
 	// Rank is the 1-based position of an eligible candidate in the
 	// ranking; 0 (omitted) for an ineligible one.
 	Rank int `json:"rank,omitempty"`
-	// Notes flag estimates that used a fallback: NoteNoQualityPrior,
-	// NoteNoLatency, NotePricingUnknown.
+	// Notes flag estimates that used a fallback (NoteNoQualityPrior,
+	// NoteNoLatency, NotePricingUnknown) and the prompt cache's part in
+	// the cost (NotePromptCacheWarm, NoteCacheWrite).
 	Notes []string `json:"notes,omitempty"`
 }
 
@@ -105,6 +124,12 @@ const (
 	NoteNoLatency = "no latency estimate; assumed 1000ms"
 	// NotePricingUnknown: the deployment's prices are not set.
 	NotePricingUnknown = "pricing unknown"
+	// NotePromptCacheWarm: the deployment's provider holds a prefix of
+	// the request, so est_cached_tokens are priced at cached_input.
+	NotePromptCacheWarm = "prompt cache warm; est_cached_tokens at cached_input"
+	// NoteCacheWrite: the request carries cache breakpoints on this
+	// deployment, so its uncached input is priced at cache_write.
+	NoteCacheWrite = "uncached input priced as a cache write"
 )
 
 // round4 rounds v to 4 decimal places for display.

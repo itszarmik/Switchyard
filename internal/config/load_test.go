@@ -102,8 +102,12 @@ func TestLoadHappyPath(t *testing.T) {
 			MemoryMaxEntries: DefaultCacheMemoryMaxEntries,
 		},
 		SemanticCache: SemanticCacheConfig{LookupTimeout: Duration(DefaultSemanticLookupTimeout)},
-		RateLimits:    RateLimits{FailMode: DefaultRateLimitFailMode, AuthFailuresPerMinute: DefaultAuthFailuresPerMinute},
-		Telemetry:     Telemetry{Tracing: Tracing{SampleRatio: DefaultTracingSampleRatio, ServiceName: DefaultTracingServiceName}},
+		PromptCache: PromptCacheConfig{
+			AffinityTTL: Duration(DefaultAffinityTTL), Lookback: DefaultAffinityLookback,
+			LookupTimeout: Duration(DefaultAffinityLookupTimeout), MaxEntries: DefaultAffinityMaxEntries,
+		},
+		RateLimits: RateLimits{FailMode: DefaultRateLimitFailMode, AuthFailuresPerMinute: DefaultAuthFailuresPerMinute},
+		Telemetry:  Telemetry{Tracing: Tracing{SampleRatio: DefaultTracingSampleRatio, ServiceName: DefaultTracingServiceName}},
 	}
 	if diff := cmp.Diff(want, cfg, cmp.Comparer(func(a, b Secret) bool { return a.Value() == b.Value() })); diff != "" {
 		t.Errorf("Config mismatch (-want +got):\n%s", diff)

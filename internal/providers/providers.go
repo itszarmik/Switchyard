@@ -61,7 +61,32 @@ type Request struct {
 	// the client sent it instead of setting include_usage, so the stream
 	// may carry no usage.
 	NoStreamUsage bool
+	// PromptCache is the request's prompt-cache options, from its
+	// effective policy (DESIGN §11.4). The zero value places no automatic
+	// cache breakpoints; the client's own markers are forwarded to
+	// Anthropic either way.
+	PromptCache PromptCache
+	// Breakpoints, when set, is told how many cache breakpoints an
+	// adapter sent and whose they were (BreakpointsClient or
+	// BreakpointsAuto), for switchyard_prompt_cache_breakpoints_total.
+	Breakpoints func(source string, n int)
 }
+
+// PromptCache is a request's prompt-cache options (config
+// prompt_cache.breakpoints and ttl).
+type PromptCache struct {
+	// Auto places breakpoints on a request that has no markers of its
+	// own, where the adapter supports them (Anthropic).
+	Auto bool
+	// TTL1h gives the automatic breakpoints the 1-hour lifetime.
+	TTL1h bool
+}
+
+// Breakpoint sources, as Request.Breakpoints reports them.
+const (
+	BreakpointsClient = "client"
+	BreakpointsAuto   = "auto"
+)
 
 // Completer is implemented by adapters that can serve the legacy
 // /v1/completions endpoint natively. Deployments of other adapters are

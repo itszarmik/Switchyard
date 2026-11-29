@@ -128,6 +128,7 @@ func (st *loadState) validate(c *Config) {
 	st.validateEvaluation(c, models)
 	st.validateShadow(c, models)
 	st.validateCache(c, models)
+	st.validatePromptCache(c)
 	st.validateRateLimits(c)
 	st.validateTracing(&c.Telemetry.Tracing)
 	st.checkLiteralSecrets(c)
@@ -376,6 +377,9 @@ func (st *loadState) validateProviders(ps []Provider) map[string]string {
 
 		if p.MaxConcurrency < 0 {
 			st.errorAt(base+".max_concurrency", "must not be negative; use 0 for unlimited")
+		}
+		if p.ForwardCacheControl && p.Type != "openai" {
+			st.errorAt(base+".forward_cache_control", "applies only to type openai providers; the anthropic adapter always forwards cache_control, and the gemini adapter never does")
 		}
 		st.checkPositive(base+".timeouts.connect", p.Timeouts.Connect)
 		st.checkPositive(base+".timeouts.first_token", p.Timeouts.FirstToken)

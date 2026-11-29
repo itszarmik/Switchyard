@@ -201,7 +201,7 @@ func changePrices(c config.PriceChange) string {
 	for _, f := range []struct {
 		name string
 		p    config.Price
-	}{{"input", c.Input}, {"output", c.Output}, {"cached_input", c.CachedInput}, {"cache_write", c.CacheWrite}} {
+	}{{"input", c.Input}, {"output", c.Output}, {"cached_input", c.CachedInput}, {"cache_write", c.CacheWrite}, {"cache_write_1h", c.CacheWrite1h}} {
 		if f.p.IsSet() {
 			parts = append(parts, f.name+" "+f.p.String())
 		}

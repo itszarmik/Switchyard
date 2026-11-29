@@ -15,8 +15,12 @@ type Tokens struct {
 	Input int64
 	// CachedInput was read from the provider's prompt cache.
 	CachedInput int64
-	// CacheWrite was written to the provider's prompt cache.
+	// CacheWrite was written to the provider's prompt cache, with its
+	// default lifetime (5 minutes on Anthropic).
 	CacheWrite int64
+	// CacheWrite1h was written to Anthropic's prompt cache with the
+	// 1-hour lifetime, billed at cache_write_1h.
+	CacheWrite1h int64
 	// Output is completion tokens, including hidden reasoning tokens.
 	Output int64
 }
@@ -24,18 +28,20 @@ type Tokens struct {
 // Add returns the class-by-class sum of t and o.
 func (t Tokens) Add(o Tokens) Tokens {
 	return Tokens{
-		Input:       t.Input + o.Input,
-		CachedInput: t.CachedInput + o.CachedInput,
-		CacheWrite:  t.CacheWrite + o.CacheWrite,
-		Output:      t.Output + o.Output,
+		Input:        t.Input + o.Input,
+		CachedInput:  t.CachedInput + o.CachedInput,
+		CacheWrite:   t.CacheWrite + o.CacheWrite,
+		CacheWrite1h: t.CacheWrite1h + o.CacheWrite1h,
+		Output:       t.Output + o.Output,
 	}
 }
 
 // FromUsage normalizes OpenAI-wire usage, which every adapter produces. On
 // the wire, prompt_tokens includes cached_tokens and cache_write_tokens, so
-// Input is prompt_tokens minus both, floored at 0. Output is
-// completion_tokens, which already includes reasoning tokens. Negative
-// counts are treated as 0. A nil u yields zero Tokens; embeddings, which
+// Input is prompt_tokens minus both, floored at 0. cache_write_tokens
+// includes the 1-hour writes of cache_write_1h_tokens, which become
+// CacheWrite1h, the rest CacheWrite. Output is completion_tokens, which
+// already includes reasoning tokens. Negative counts are treated as 0. A nil u yields zero Tokens; embeddings, which
 // report only prompt_tokens, yield Input = prompt_tokens.
 func FromUsage(u *schema.Usage) Tokens {
 	if u == nil {
@@ -44,9 +50,11 @@ func FromUsage(u *schema.Usage) Tokens {
 	var t Tokens
 	if d := u.PromptTokensDetails; d != nil {
 		t.CachedInput = max(d.CachedTokens, 0)
-		t.CacheWrite = max(d.CacheWriteTokens, 0)
+		writes := max(d.CacheWriteTokens, 0)
+		t.CacheWrite1h = min(max(d.CacheWrite1hTokens, 0), writes)
+		t.CacheWrite = writes - t.CacheWrite1h
 	}
-	t.Input = max(u.PromptTokens-t.CachedInput-t.CacheWrite, 0)
+	t.Input = max(u.PromptTokens-t.CachedInput-t.CacheWrite-t.CacheWrite1h, 0)
 	t.Output = max(u.CompletionTokens, 0)
 	return t
 }
@@ -66,7 +74,8 @@ func EstimateTokens(inputEstimate, outputBytes int64) Tokens {
 // Cost prices t at p for a chat (or completions) deployment. The second
 // result reports whether the cost is known, which needs both the input and
 // the output price. Cached input and cache writes without their own price
-// are charged at the input price. An unknown cost is returned as 0. Prices
+// are charged at the input price, and 1-hour writes without their own at
+// the cache-write price (and without that at input). An unknown cost is returned as 0. Prices
 // are per million tokens and the result is exact. Negative counts are
 // treated as 0.
 func Cost(t Tokens, p config.Pricing) (Money, bool) {
@@ -127,6 +136,10 @@ func cost(t Tokens, p config.Pricing, needOutput bool) (Money, bool) {
 	if !ok {
 		write = in
 	}
+	write1h, ok := nanoPerMillion(p.CacheWrite1h)
+	if !ok {
+		write1h = write
+	}
 	// A price of n nano-USD per million tokens is n×1e-9/1e6 USD = n×1e-15
 	// USD = n femto-USD per token, so the sum below is exact femto-USD.
 	total := new(big.Int)
@@ -138,6 +151,7 @@ func cost(t Tokens, p config.Pricing, needOutput bool) (Money, bool) {
 		{t.Input, in},
 		{t.CachedInput, cached},
 		{t.CacheWrite, write},
+		{t.CacheWrite1h, write1h},
 		{t.Output, out},
 	} {
 		if c.tokens <= 0 {

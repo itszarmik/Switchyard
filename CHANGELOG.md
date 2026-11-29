@@ -6,6 +6,82 @@ the configuration or the API.
 
 ## Unreleased
 
+### Prompt caching (P12)
+
+- Routing is prompt-cache-aware. After a served response the gateway
+  records, under a tenant-scoped hash chain of the tools, system messages
+  and each message (only hashes, deployment ids, token counts and times,
+  never content), which deployment served the prompt and the tokens its
+  provider reported as cached or written. The next turn's estimate prices
+  up to that many input tokens at that deployment's `cached_input`, so a
+  conversation stays where its cache is exactly when staying is cheaper.
+  The hash chain follows the prefix as Anthropic renders it (tools,
+  `tool_choice`, `response_format` and every system message first);
+  entries are recorded only where the provider can serve them (on Claude
+  and `forward_cache_control` hosts, where a breakpoint sent ends the
+  prefix or a message), and a discount is estimated only when the request
+  can read it (there, through a breakpoint within Anthropic's 20-block
+  lookback).
+  The store is in memory per replica, or the state Redis with
+  `storage.mode: redis`; a failure is a miss. New route reason
+  `prefix_affinity`; the explanation gains `prompt_cache` and per-candidate
+  `est_cached_tokens`.
+- **Behavior change:** affinity is on by default
+  (`policies[].prompt_cache.affinity: true`). It only uses tokens a
+  provider reported, so it changes nothing where nothing is cached.
+- New provider option `forward_cache_control` (type `openai` only): forward
+  client `cache_control` markers to an OpenAI-compatible host that takes
+  them instead of removing them. Such a deployment is treated as a Claude cache
+  everywhere (written-at-breakpoints pricing, discount and records), with
+  client markers only.
+- The router's remaining-budget filter now uses budget admission's
+  pessimistic estimate (no cached discount, input at the cache-write
+  price where breakpoints go, admission's own output estimate),
+  so a deployment it keeps is never refused for budget; a cheaper one that
+  fits serves instead of a 429.
+- **Behavior change:** client `cache_control` markers on content parts,
+  system parts, tools (on the tool or its function) and tool results are
+  now forwarded to Claude (they were dropped), and removed for OpenAI-wire
+  upstreams (they were forwarded; an OpenAI-compatible host that accepts
+  them, such as a proxy to Claude, no longer gets them). The gemini
+  adapter ignores them as before.
+- `policies[].prompt_cache.breakpoints: auto` places two block-level
+  markers on Anthropic requests without markers of their own: after the
+  tools and system prompt, and on the last block; `ttl: 1h` gives them the
+  1-hour lifetime. Off by default. **Behavior change:** the shipped
+  configs (example, compose and Helm) turn it on in their default policy.
+- 1-hour cache writes have their own price, `cache_write_1h` (2× input on
+  Anthropic; set in the shipped catalog for the Claude models), and token
+  class: `usage.prompt_tokens_details.cache_write_1h_tokens` (within
+  `cache_write_tokens`), `switchyard_tokens_total{class="cache_write_1h"}`,
+  the ledger column `cache_write_1h_tokens` (Postgres migration 0004) and
+  `tokens.cache_write_1h` in reports. Validation warns about a policy with
+  1-hour automatic markers on an Anthropic deployment without the price.
+- Automatic breakpoints apply only to Anthropic deployments with the
+  `prompt_caching` capability; client markers go to every Anthropic
+  deployment and are priced as writes there. Budget admission prices the input of a
+  request with breakpoints at the cache-write price, so it never
+  undershoots.
+- Privacy: the gateway's affinity entries are tenant-scoped and hold no
+  content, but a provider's cache is shared by everything sent with one
+  credential, so `cached_tokens` can show a tenant that another sent the
+  same prefix (as OpenAI's and Gemini's implicit caching already could).
+  Tenants that must not learn of each other need separate provider
+  credentials.
+- New top-level `prompt_cache` block (restart-only): `affinity_ttl` (5m),
+  `lookback` (8), `lookup_timeout` (20ms), `max_entries` (100000).
+- New metrics `switchyard_prompt_cache_affinity_total{result}` (with
+  `skipped` while the Redis store's circuit is open after failures),
+  `switchyard_prompt_cache_records_total{result}`,
+  `switchyard_prompt_cache_lookup_seconds` and
+  `switchyard_prompt_cache_breakpoints_total{provider,source}`; the request
+  line gains `cached_tokens`, `cache_write_tokens`, `prompt_cache` and
+  `prompt_cache_tokens`.
+- The fakes simulate provider caches when asked: `fakeanthropic`
+  (`Options.Cache`: breakpoints, the 20-block lookback, lifetimes, the
+  4-marker limit) and `fakeupstream` (`Options.Cache`: automatic prefix
+  caching).
+
 ### Configuration
 
 - Validation warns when a provider's `timeouts.total` is longer than

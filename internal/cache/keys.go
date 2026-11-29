@@ -65,8 +65,13 @@ func ScopeID(scope, tenant, keyID, user string) string {
 	}
 }
 
-// escapeID returns id with every byte outside [a-z0-9_-] written as %XX.
-// The mapping is injective, and identity for valid config IDs.
+// EscapeID returns id with every byte outside [a-z0-9_-] written as %XX,
+// as every gateway key escapes tenant and key IDs (ScopeID). The mapping
+// is injective, and identity for valid config IDs, so ':' never appears
+// inside an escaped ID.
+func EscapeID(id string) string { return escapeID(id) }
+
+// escapeID is EscapeID.
 func escapeID(id string) string {
 	safe := func(c byte) bool {
 		return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-'

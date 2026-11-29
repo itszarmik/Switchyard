@@ -2,13 +2,14 @@
 
 | | |
 |---|---|
-| Status | Design approved. **P0–P11 complete** (P8 was done ahead of P6/P7 at the user's request). v0.1.0 released on 2026-11-19 and v0.2.0 (the Helm chart) on 2026-11-21 and v0.3.0 (dated catalog prices) on 2026-11-23 and v0.4.0 (the native Gemini adapter) on 2026-11-26 (github.com/itszarmik/Switchyard); CI and the release workflow pass on GitHub. The live smoke tests, a live judge-quality check, a live semantic-cache check (`make semantic-eval`) and a quickstart with a real provider key have not run yet (no provider keys on the build machine). |
+| Status | Design approved. **P0–P12 complete** (P12, prompt-cache-aware routing, is not released yet) (P8 was done ahead of P6/P7 at the user's request). v0.1.0 released on 2026-11-19 and v0.2.0 (the Helm chart) on 2026-11-21 and v0.3.0 (dated catalog prices) on 2026-11-23 and v0.4.0 (the native Gemini adapter) on 2026-11-26 (github.com/itszarmik/Switchyard); CI and the release workflow pass on GitHub. The live smoke tests, a live judge-quality check, a live semantic-cache check (`make semantic-eval`) and a quickstart with a real provider key have not run yet (no provider keys on the build machine). |
 | Version | 0.1, 2026-11-09 |
 | Companion | [DESIGN.md](DESIGN.md) |
 
 ## Working agreement
 
-- **Phases are delivered one at a time.** At the end of each phase I report what changed, give you commands to verify it yourself, share the test results, and note any decisions I made. Then I stop and wait for your go-ahead.
+- **Phases are delivered one at a time.** At the end of each phase I report what changed, give you commands to verify it yourself, share the test results, and note any decisions I made.
+- **Since 2026-11-29 I don't wait for a go-ahead** (your instruction): I commit and push each finished, verified phase, fix CI, and move on to the next phase, choosing it from the backlog by the value it adds. Releases are cut at milestones and reported. The standing constraints still hold: CI and tests never call a real provider, and no downloads without your OK.
 - **Every phase leaves the repo releasable.** It builds, all tests pass, and the docs are current.
 - **Scope changes are written into this file first**, so the plan stays the source of truth.
 
@@ -60,6 +61,7 @@
 | P9 | Helm chart for Kubernetes | M | P7 |
 | P10 | Dated catalog prices | S | P4 |
 | P11 | Native Gemini adapter | L | P2, P10 |
+| P12 | Prompt-cache-aware routing | L | P5, P11 |
 
 Sizes are relative (S < M < L), not calendar estimates.
 
@@ -727,6 +729,59 @@ All ten criteria pass with automated tests. Key ones: `TestConformanceThroughGat
 
 **Released** as v0.4.0 on 2026-11-26: CI passed on the P11 commit (026e7c5) and the release commit (5127a71). The release workflow's check job first failed on `TestAcceptanceDropUnsupportedParams`, a Phase 2 test that read the gateway's logs once, before the access-log line had arrived; it passed on a rerun, and the test now waits for the line.
 
+## P12: Prompt-cache-aware routing
+
+**Goal:** stop paying full price for input the providers already hold. Cached input costs 5–10% of the input price (2.5% on Claude Fable 5.2), and long system prompts, tool definitions and multi-turn conversations repeat the same prefix on every request. Switchyard today accounts for cached tokens exactly but routes as if no cache existed, drops the `cache_control` markers clients send for Claude, and never sets any itself. Research: scratchpad p12/cache-research.md (official docs, 2026-11-29).
+
+**Decisions (2026-11-29)**
+
+- **Routing stays cost-driven; affinity is a cost, not a rule.** The router's estimate becomes cache-aware: a deployment that recently served the same prefix for the tenant is estimated with the tokens its provider reported as cached or written last time, at `cached_input`; a cold deployment where the gateway will place breakpoints pays the write premium (`cache_write` − `input`) on the prefix. Ranking, cost caps and the explanation read that estimate, so a warm deployment wins exactly when staying is cheaper, and quality tiers and `prefer` still come first.
+- **Observed, not assumed.** The discount uses the cached plus written tokens the provider reported for that prefix, so a provider or model that doesn't cache (or a prompt under its minimum) gets no discount, with no per-model minimum table to maintain.
+- **Prefix identity** is a chain of SHA-256 hashes over the canonical tools, system messages and each message in turn, scoped by tenant. A response records its whole prompt's hash; a request looks up its own chain's last positions (the previous turn's prompt, a few tool steps back) and the tools-plus-system hash, in one batch, and takes the longest match.
+- **Store:** in memory per replica, or the Redis state instance when `storage.mode: redis`, under `sy:pa:v1:`, with a short lookup timeout. A failure is a miss, never an error.
+- **Claude breakpoints:** client `cache_control` on content parts, tools and tool results is forwarded to Anthropic (it is dropped today) and removed for other providers. With a policy's `prompt_cache.breakpoints: auto`, a request that has no markers of its own gets block-level markers on the end of the tools-and-system prefix and on its last block (block-level rather than top-level, which some Anthropic-compatible hosts refuse).
+- **1-hour cache TTL** is supported, with its own price (`cache_write_1h`, 2× input on Anthropic) and token class, so accounting stays exact.
+- **Defaults:** affinity on (it only uses observed tokens, and it's what lowers the bill); automatic breakpoints off in code (a write costs 1.25× input before any read pays it back) and on in the shipped configs.
+- **Privacy:** prefix hashes are tenant-scoped, so one tenant's routing never reveals that another sent the same prompt. Only hashes and token counts are stored, never content.
+
+**Scope**
+
+- Cache-aware estimates and ranking in the router; explanation fields and notes.
+- The affinity store (memory and Redis), its lookup and record points in the gateway, skipped for the explain endpoint's dry runs.
+- `cache_control` passthrough and automatic breakpoints in the anthropic adapter; removal in the openai and gemini adapters.
+- `cache_write_1h` price, token class, usage event, Postgres migration and reports.
+- Config: a per-policy `prompt_cache` block and a top-level `prompt_cache` block for the store; validation, defaults, generated reference, shipped configs.
+- Fakes that simulate provider caches (Anthropic breakpoints, OpenAI automatic prefix caching), metrics, log fields, docs.
+- **Deferred:** OpenAI's explicit `prompt_cache_breakpoint` (GPT-5.6+), Gemini explicit `cachedContents`, and cache-aware budget admission (admission stays pessimistic).
+
+**Acceptance** (written 2026-11-29)
+
+- [x] Through the binary and fakes, a multi-turn conversation on a model with two deployments of equal list price stays on the deployment that served the previous turn, and the ledger shows the cached tokens priced at `cached_input`.
+- [x] With `model: "auto"`, a warm deployment of a pricier model is kept over a cold cheaper one exactly when the cache-aware estimate says it is cheaper, and the explanation shows both estimates and the cached tokens behind them; a test covers both outcomes with hand-computed numbers.
+- [x] Client `cache_control` (with and without `ttl`) on text and image parts, system parts, tool definitions and tool results reaches Anthropic unchanged, and never reaches OpenAI or Gemini.
+- [x] `breakpoints: auto` places at most 4 markers in total, never adds any when the client sent its own, puts the prefix marker after the last tool and system block and the conversation marker on the last block, and never violates the longer-TTL-first rule.
+- [x] 1-hour writes are priced at `cache_write_1h`, reported as their own token class in the usage event, the Postgres ledger (migration) and reports, and a config whose policy uses `ttl: 1h` on a deployment without that price gets a validation warning.
+- [x] Affinity works across replicas with Redis and per replica in memory; a Redis failure or timeout is a miss and is counted; tenant scoping is tested; nothing but hashes, deployment ids and token counts is stored.
+- [x] Routing overhead stays within budget: computing the prefix chain for a 200 KB conversation and looking it up in memory adds at most 2 ms at p99.
+- [x] Metrics (`switchyard_prompt_cache_affinity_total{result}`, `switchyard_prompt_cache_breakpoints_total{provider}`) and request-line fields (`cached_tokens`, `cache_write_tokens`, `prompt_cache`) are documented and tested.
+- [x] Docs: DESIGN (estimate, affinity, breakpoints, decision D19), README, configuration reference, runbook, CHANGELOG.
+- [x] `make check`, helm-lint, configdoc check, config validate and catalog lint pass.
+
+**Outcome (2026-11-29)**
+
+All ten criteria pass with automated tests. Key ones: through the binary, `TestPromptCacheAcceptanceConversationStays`, `TestPromptCacheAcceptanceWarmVersusCheap` (0.01395 vs 0.0125 USD: the cold cheaper model serves; 0.01119 vs 0.0125: the warm one does) and `TestPromptCacheAcceptanceReplicas` (two binaries sharing Redis, then Redis gone); in packages, `TestCacheAwareEstimate`, `TestAffinityRecords`, `TestAffinityRecordsBreakpoints`, `TestAffinityAcrossReplicas`, `TestAffinityStoreFailure`, `TestCacheControlPassthrough`, `TestAutomaticBreakpoints`, `TestCacheControlRemoved`, `TestCacheControlIgnored`, `TestCacheWrite1h`, `TestPromptCacheValidation` and `TestChainLatencyP99` (200 KB conversation, markers, chain and memory lookup: p99 about 0.6 ms). `make check`, helm-lint, the docs check, `config validate` and `catalog lint` pass (`make test-integration`, which needs Docker, passed before the second review's fixes and was not rerun); the new tests pass with `-race -count=10`.
+
+- **Prefix chain** over the prefix as Anthropic renders it: `h_0` covers tools, `tool_choice`, `response_format` and every system and developer message wherever it is; then each other message. A hand-written scanner hashes a tagged canonical form (sorted keys, decoded escapes, no `cache_control` within three object levels, names matched as encoding/json does) straight into SHA-256.
+- **Record** only where the provider can serve the prefix from cache: on a deployment that caches at breakpoints (Anthropic, or a `forward_cache_control` openai host: one predicate, `CachesAtBreakpoints`), the positions a breakpoint sent ends (position 0 only for a marker on the last system block, or the last tool when there is no system content; position i only for a marker on message i's last block), each estimated at 1,024 tokens or more; elsewhere `h_n` and `h_0`; each `min(T, its estimate)`. T = 0 records nothing and deletes the matched entry on the same deployment.
+- **Estimate.** On a breakpoint cache the discount applies only when a breakpoint the request carries sits at the matched position, or after it with fewer than 20 blocks between (Anthropic's lookback). Client markers are priced as writes on every breakpoint cache, automatic ones only on Anthropic deployments with `prompt_caching`. `max_cost_per_request` reads the cache-aware estimate; the remaining-budget filter reads admission's pessimistic one, output estimate included, so the two never disagree.
+- **Breakpoints** go on the last client system block, not the JSON-mode instruction; a tool result's part-level marker moves to the `tool_result`. One definition of a marker (`promptcache.ClientMarkers`) serves the gateway and the adapter.
+- **Store.** Memory or the state Redis behind a circuit (10 consecutive failures, 2 s open, then a probe); records are counted in `switchyard_prompt_cache_records_total`. `forward_cache_control` lets an openai-type provider keep client markers.
+- **Observe mode.** Affinity steers the measured (full) decision only; the served pinned decision ignores it but still pays the write premium.
+
+**Review.** A first read-only review found 0 high and 4 medium defects; fixed: the capability gate, admission undershooting writes, marker counting. An independent second review found 2 high, 3 medium and 7 low: phantom prefix entries on Anthropic without a breakpoint (H1), a 429 where a cheaper deployment fit because the budget filter read the discounted estimate (H2), a discount without breakpoints (M1), a chain that missed what changes Claude's rendered prefix (M2), client-marker writes unpriced without `prompt_caching` (M3), and seven low ones (marker spelling, record visibility, lookback doc, route-reason wording, test consistency, async waits, no circuit breaker). All are fixed, each with a regression test (`TestPromptCacheRegression*` through the binary for H1, H2, M1 and M2). Its verification pass confirmed them and found five more: a position-0 record for a marker that does not end the prefix (N1, high: a tool marker with an unmarked system prompt gave a 3× pricier routing), `forward_cache_control` hosts treated as implicit caches (N2), a budget filter stricter than admission without `max_tokens` (N3), `prompt_cache.lookback` used as Anthropic's 20-block lookback (N4), and circuit tuning (N5). All are fixed, with `TestPromptCacheRegressionToolMarkerPrefix` through the binary for N1. Documented rather than changed: a provider's cache is shared by everything sent with one credential, so `cached_tokens` can show one tenant that another sent the same prefix (true of OpenAI and Gemini already); affinity is tenant-wide whatever the response cache's scope; thinking and effort parameters are not in the chain.
+
+**Not yet run:** anything against a live provider: real cache reporting, Anthropic's error texts for marker limits, and whether OpenAI-compatible hosts want `cache_control`. The OTel GenAI cache-token attributes are not set: the codebase spells its GenAI keys by hand and pins no convention version that defines them.
+
 ## Post-MVP backlog
 
 - **SaaS:**
@@ -739,7 +794,7 @@ All ten criteria pass with automated tests. Key ones: `TestConformanceThroughGat
   - The Responses API (a stateless subset).
   - Gemini embeddings and safety settings through the native adapter (deferred from P11).
   - Normalizing reasoning parameters across providers.
-  - Conversation stickiness and prefix affinity, and automatic Anthropic `cache_control`.
+  - Prompt caching beyond P12: OpenAI's explicit `prompt_cache_breakpoint` (GPT-5.6+), Gemini explicit `cachedContents`, cache-aware budget admission, and mid-conversation Anthropic markers for steps that add 20 or more blocks (beyond the lookback).
   - Hedged requests for latency profiles, and request coalescing across replicas.
   - Opt-in, sampled, redacted payload logging, and per-tenant cache encryption.
   - Price sync from provider pricing pages.

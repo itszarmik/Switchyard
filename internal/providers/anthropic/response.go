@@ -40,7 +40,13 @@ type (
 		OutputTokens             *int64 `json:"output_tokens"`
 		CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
 		CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
-		OutputTokensDetails      *struct {
+		// CacheCreation splits cache_creation_input_tokens by lifetime;
+		// its counts add up to it.
+		CacheCreation *struct {
+			Ephemeral5m *int64 `json:"ephemeral_5m_input_tokens"`
+			Ephemeral1h *int64 `json:"ephemeral_1h_input_tokens"`
+		} `json:"cache_creation"`
+		OutputTokensDetails *struct {
 			ThinkingTokens *int64 `json:"thinking_tokens"`
 		} `json:"output_tokens_details"`
 	}
@@ -167,6 +173,9 @@ func (u *anthropicUsage) merge(u2 anthropicUsage) {
 	if u2.CacheReadInputTokens != nil {
 		u.CacheReadInputTokens = u2.CacheReadInputTokens
 	}
+	if u2.CacheCreation != nil {
+		u.CacheCreation = u2.CacheCreation
+	}
 	if u2.OutputTokensDetails != nil && u2.OutputTokensDetails.ThinkingTokens != nil {
 		u.OutputTokensDetails = u2.OutputTokensDetails
 	}
@@ -176,8 +185,11 @@ func (u *anthropicUsage) merge(u2 anthropicUsage) {
 // prompt_tokens is input + cache read + cache creation, because Anthropic's
 // input_tokens excludes cached tokens; cached_tokens is the cache read and
 // cache_write_tokens the cache creation, so that the uncached input is
-// prompt_tokens minus both; completion_tokens is the output, and
-// reasoning_tokens the thinking tokens when reported.
+// prompt_tokens minus both, and cache_write_1h_tokens the part of it
+// written with the 1-hour lifetime (cache_creation.ephemeral_1h_input_tokens,
+// at most the creation), which is billed at its own price;
+// completion_tokens is the output, and reasoning_tokens the thinking
+// tokens when reported.
 func (u anthropicUsage) normalize() *schema.Usage {
 	val := func(p *int64) int64 {
 		if p == nil {
@@ -185,11 +197,17 @@ func (u anthropicUsage) normalize() *schema.Usage {
 		}
 		return *p
 	}
-	read := val(u.CacheReadInputTokens)
+	read, created := val(u.CacheReadInputTokens), val(u.CacheCreationInputTokens)
+	var hour int64
+	if c := u.CacheCreation; c != nil {
+		hour = min(max(val(c.Ephemeral1h), 0), max(created, 0))
+	}
 	out := &schema.Usage{
-		PromptTokens:        val(u.InputTokens) + read + val(u.CacheCreationInputTokens),
-		CompletionTokens:    val(u.OutputTokens),
-		PromptTokensDetails: &schema.PromptTokensDetails{CachedTokens: read, CacheWriteTokens: val(u.CacheCreationInputTokens)},
+		PromptTokens:     val(u.InputTokens) + read + created,
+		CompletionTokens: val(u.OutputTokens),
+		PromptTokensDetails: &schema.PromptTokensDetails{
+			CachedTokens: read, CacheWriteTokens: created, CacheWrite1hTokens: hour,
+		},
 	}
 	out.TotalTokens = out.PromptTokens + out.CompletionTokens
 	if d := u.OutputTokensDetails; d != nil && d.ThinkingTokens != nil {

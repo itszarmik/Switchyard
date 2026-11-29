@@ -120,6 +120,11 @@ type Options struct {
 	// Sequence, as chat completions do. Without Embed, the path is unknown
 	// (404). Embed must be safe for concurrent use.
 	Embed func(input string) []float32
+	// Cache, when set, turns on the automatic prefix-caching simulation
+	// (see CacheOptions): chat completions then report cached_tokens for
+	// the prefixes earlier requests left. Off, the fake reports none
+	// unless scripted.
+	Cache *CacheOptions
 	// Listener, when set, is the listener the server serves on, for a
 	// standalone fake (test/fakeupstream/cmd/fakeupstream) on a fixed
 	// address. When nil, the server listens on a random loopback port, as
@@ -167,6 +172,9 @@ type Server struct {
 	closeOnce sync.Once
 	seq       atomic.Uint64
 
+	// cache is the prefix-caching simulation, or nil.
+	cache *prefixCache
+
 	mu       sync.Mutex
 	behavior Behavior
 	queue    []Behavior // per-request behaviors, see Sequence
@@ -183,6 +191,9 @@ func New(opts Options) *Server {
 	}
 	s.opts.Models = append([]string(nil), opts.Models...)
 	s.opts.Listener = nil // Close closes it through s.ts
+	if opts.Cache != nil {
+		s.cache = newPrefixCache(*opts.Cache)
+	}
 	s.ts = httptest.NewUnstartedServer(http.HandlerFunc(s.serveHTTP))
 	if opts.Listener != nil {
 		// httptest's own documented way to serve on a chosen listener.
@@ -234,13 +245,16 @@ func (s *Server) Sequence(bs ...Behavior) {
 }
 
 // Reset restores the default behavior, drops any sequence and forgets the
-// recorded requests.
+// recorded requests and the simulated cache's prefixes.
 func (s *Server) Reset() {
 	s.mu.Lock()
 	s.queue = nil
 	s.behavior = Behavior{}
 	s.records = nil
 	s.mu.Unlock()
+	if s.cache != nil {
+		s.cache.reset()
+	}
 }
 
 // Requests returns a snapshot of the recorded requests, oldest first.
@@ -499,6 +513,13 @@ func (s *Server) chat(ctx context.Context, out *responder, body []byte) {
 		for i := range p.choices {
 			p.choices[i].finish = b.FinishReason
 		}
+	}
+	if s.cache != nil && b.Usage == nil {
+		prompt, cached, written := s.cache.simulate(body)
+		p.usage.PromptTokens = max(1, prompt)
+		p.usage.TotalTokens = p.usage.PromptTokens + p.usage.CompletionTokens
+		p.usage.PromptTokensDetails.CachedTokens = cached
+		p.usage.PromptTokensDetails.CacheWriteTokens = written
 	}
 	if u := b.Usage; u != nil {
 		p.usage = usage{PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens, TotalTokens: u.PromptTokens + u.CompletionTokens}

@@ -65,6 +65,10 @@ type (
 		ToolUseID string          `json:"tool_use_id,omitempty"`
 		// Content is a tool_result's content: a string or text blocks.
 		Content any `json:"content,omitempty"`
+		// CacheControl is the block's prompt-cache breakpoint: the
+		// client's object, forwarded as it is, or the adapter's own (see
+		// placeBreakpoints).
+		CacheControl json.RawMessage `json:"cache_control,omitempty"`
 	}
 	imageSource struct {
 		Type      string `json:"type"` // base64 or url
@@ -80,6 +84,9 @@ type (
 		Description string          `json:"description,omitempty"`
 		InputSchema json.RawMessage `json:"input_schema"`
 		Strict      *bool           `json:"strict,omitempty"`
+		// CacheControl is the tool's prompt-cache breakpoint, as for
+		// block.
+		CacheControl json.RawMessage `json:"cache_control,omitempty"`
 	}
 	toolChoice struct {
 		Type                   string `json:"type"` // auto, any, tool or none
@@ -103,6 +110,9 @@ type (
 		ToolCalls    []openAIToolCall `json:"tool_calls"`
 		ToolCallID   string           `json:"tool_call_id"`
 		FunctionCall json.RawMessage  `json:"function_call"`
+		// CacheControl is a marker on the whole message, which goes on its
+		// last block (a tool message's tool_result).
+		CacheControl json.RawMessage `json:"cache_control"`
 	}
 	openAIToolCall struct {
 		ID       string `json:"id"`
@@ -119,15 +129,20 @@ type (
 		ImageURL *struct {
 			URL string `json:"url"`
 		} `json:"image_url"`
+		CacheControl json.RawMessage `json:"cache_control"`
 	}
+	// openAITool takes cache_control on the tool or on its function, as
+	// clients put it in either place.
 	openAITool struct {
 		Type     string `json:"type"`
 		Function *struct {
-			Name        string          `json:"name"`
-			Description string          `json:"description"`
-			Parameters  json.RawMessage `json:"parameters"`
-			Strict      *bool           `json:"strict"`
+			Name         string          `json:"name"`
+			Description  string          `json:"description"`
+			Parameters   json.RawMessage `json:"parameters"`
+			Strict       *bool           `json:"strict"`
+			CacheControl json.RawMessage `json:"cache_control"`
 		} `json:"function"`
+		CacheControl json.RawMessage `json:"cache_control"`
 	}
 	openAIResponseFormat struct {
 		Type       string `json:"type"`
@@ -199,9 +214,11 @@ func (a *Adapter) translate(req *providers.Request, stream bool) ([]byte, error)
 	if err := a.translateTools(c, &out); err != nil {
 		return nil, err
 	}
+	clientSystem := len(out.System)
 	if err := a.translateResponseFormat(req, &out); err != nil {
 		return nil, err
 	}
+	placeBreakpoints(req, &out, clientSystem)
 
 	body, err := marshal(out)
 	if err != nil {
@@ -243,6 +260,7 @@ func (a *Adapter) translateMessages(req *providers.Request, out *messagesRequest
 			if err != nil {
 				return err
 			}
+			markLast(texts, m.CacheControl)
 			out.System = append(out.System, texts...)
 			continue
 		case "user":
@@ -273,15 +291,29 @@ func (a *Adapter) translateMessages(req *providers.Request, out *messagesRequest
 				if err != nil {
 					return err
 				}
+				// A marker on a part of the result's content goes on the
+				// tool_result itself: Anthropic caches the result as one
+				// block, not its sub-content.
+				for i := range texts {
+					if texts[i].CacheControl != nil {
+						result.CacheControl, texts[i].CacheControl = texts[i].CacheControl, nil
+					}
+				}
 				if len(texts) > 0 {
 					result.Content = texts
 				}
+			}
+			if cc := marker(m.CacheControl); cc != nil {
+				result.CacheControl = cc
 			}
 			blocks = []block{result}
 		case "function":
 			return a.unsupported("messages", "%s: the deprecated function role is not supported; use tool messages", where)
 		default:
 			return a.unsupported("messages", "%s.role must be system, developer, user, assistant or tool", where)
+		}
+		if m.Role != "tool" {
+			markLast(blocks, m.CacheControl)
 		}
 		if len(blocks) == 0 {
 			continue // an empty message adds nothing
@@ -329,7 +361,7 @@ func (a *Adapter) textBlocks(raw json.RawMessage, where string) ([]block, error)
 			return nil, a.unsupported("messages", "%s.content[%d]: only text parts are supported here", where, j)
 		}
 		if p.Text != "" {
-			out = append(out, block{Type: "text", Text: p.Text})
+			out = append(out, block{Type: "text", Text: p.Text, CacheControl: marker(p.CacheControl)})
 		}
 	}
 	return out, nil
@@ -351,7 +383,7 @@ func (a *Adapter) userBlocks(raw json.RawMessage, where string, caps schema.Capa
 		switch p.Type {
 		case "text":
 			if p.Text != "" {
-				out = append(out, block{Type: "text", Text: p.Text})
+				out = append(out, block{Type: "text", Text: p.Text, CacheControl: marker(p.CacheControl)})
 			}
 		case "image_url":
 			if !caps.Has(schema.CapVision) {
@@ -364,7 +396,7 @@ func (a *Adapter) userBlocks(raw json.RawMessage, where string, caps schema.Capa
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, block{Type: "image", Source: src})
+			out = append(out, block{Type: "image", Source: src, CacheControl: marker(p.CacheControl)})
 		default:
 			return nil, a.unsupported("messages", "%s.content[%d]: content parts of type %q are not supported", where, j, safeName(p.Type))
 		}
@@ -415,7 +447,7 @@ func (a *Adapter) assistantBlocks(m openAIMessage, where string) ([]block, error
 			return nil, a.unsupported("messages", "%s.content[%d]: content parts of type %q are not supported", where, j, safeName(p.Type))
 		}
 		if text != "" {
-			out = append(out, block{Type: "text", Text: text})
+			out = append(out, block{Type: "text", Text: text, CacheControl: marker(p.CacheControl)})
 		}
 	}
 	for j, tc := range m.ToolCalls {
@@ -513,8 +545,13 @@ func (a *Adapter) translateTools(c *schema.ChatRequest, out *messagesRequest) er
 		if t.Function.Strict != nil && *t.Function.Strict {
 			strict = t.Function.Strict
 		}
+		cc := marker(t.CacheControl)
+		if cc == nil {
+			cc = marker(t.Function.CacheControl)
+		}
 		out.Tools = append(out.Tools, tool{
 			Name: t.Function.Name, Description: t.Function.Description, InputSchema: schemaRaw, Strict: strict,
+			CacheControl: cc,
 		})
 	}
 	if len(out.Tools) == 0 {

@@ -54,7 +54,8 @@ prompts, responses, API keys, the admin token, DSNs or Redis passwords.
   [Provider key rejected](#provider-key-rejected) ·
   [Gemini tool calls rejected: missing thought signature](#gemini-tool-calls-rejected-missing-thought-signature)
 - Money: [Budget exhausted](#budget-exhausted) ·
-  [Usage events dropped](#usage-events-dropped)
+  [Usage events dropped](#usage-events-dropped) ·
+  [Prompt cache hit rate low / affinity errors](#prompt-cache-hit-rate-low--affinity-errors)
 - The gateway: [Config reload failed](#config-reload-failed) ·
   [Catalog price change failed](#catalog-price-change-failed) ·
   [Gateway overhead high](#gateway-overhead-high) ·
@@ -368,6 +369,69 @@ Raise `storage.ledger.queue_size` for more headroom, or
 `storage.ledger.batch_size` for throughput (restart required). The
 Prometheus counters `switchyard_cost_usd_total` and
 `switchyard_tokens_total` were still counted, so they bound what was lost.
+
+## Prompt cache hit rate low / affinity errors
+
+**Symptom.** Multi-turn or agent traffic costs more than expected; the
+request lines' `cached_tokens` stay 0 on later turns, or conversations
+hop between deployments of the same model (`X-Switchyard-Route-Reason`
+rarely `prefix_affinity`).
+
+**Signal.** `switchyard_prompt_cache_affinity_total`: a low `hit` share
+of lookups, `skipped` (the Redis store's circuit is open after 10 consecutive
+failures or timeouts; it probes again after 2 s), or `error` rising (the store failed or took longer than
+`prompt_cache.lookup_timeout`, 20 ms by default; the gateway warns at
+most once a minute); `switchyard_prompt_cache_lookup_seconds` near the
+timeout; `switchyard_prompt_cache_records_total{result="dropped"}` (the
+write pool is full or the circuit open) or `{result="error"}`; `switchyard_tokens_total{class="cached_input"}` flat while
+`class="input"` grows; `switchyard_prompt_cache_breakpoints_total` at 0
+for an Anthropic provider whose policy should place them.
+
+**Impact.** Cost only. A failed or slow lookup is a miss, never an
+error: the request is routed as without affinity (the cheapest
+deployment, ties by latency), and providers may still cache on their own.
+
+**What to do.**
+
+1. Errors: the store is the state Redis with `storage.mode: redis` (see
+   [State Redis down](#state-redis-down-budgets-and-rate-limits)), in
+   memory otherwise. Check its latency; a lookup is one MGET, a record one
+   pipelined SET per response.
+2. No hits at all: is affinity on for the request's effective policy
+   (`policies[].prompt_cache.affinity`, or a governance rule's
+   `set.prompt_cache`)? The request line omits `prompt_cache` when it is
+   off. With several replicas in memory mode each keeps its own entries:
+   use `storage.mode: redis` to share them.
+3. Hits but `cached_tokens` 0: the provider did not cache. For Claude,
+   requests need breakpoints: the client's `cache_control`, or
+   `prompt_cache.breakpoints: auto`. Prompts below the model's minimum
+   (512 to 4,096 tokens) are never cached; such entries are dropped after
+   the first response that reports nothing cached. An entry lasts
+   `prompt_cache.affinity_ttl` (5m, an hour after 1-hour markers) from the
+   last response that reported cached or written tokens, matching the
+   providers' lifetimes; idle conversations start cold.
+4. Clients that rebuild earlier messages (timestamps, ids or reordered
+   tool results in the history, a changing or added system message, a
+   `response_format` or `tool_choice` that changes between turns) change
+   the prefix: the hash chain covers every message's content, and tools,
+   `tool_choice`, `response_format` and every system message wherever it
+   is, as Claude renders them first.
+   On Claude, entries exist only where a breakpoint sat, and a request
+   gets the discount only through a breakpoint at or after the matched
+   position: a client that marks only some requests, or a policy with
+   `breakpoints: off`, gets none on the others. Key order,
+   whitespace, string escapes and moved `cache_control` markers do not
+   matter.
+5. Agent loops that add 20 or more blocks between turns outrun
+   Anthropic's 20-block lookback; add a client marker mid-conversation.
+   A lookup reads only the last `prompt_cache.lookback` positions (8,
+   counting non-system messages; a tool step is one plus its number of
+   tool calls) plus the tools-and-system prefix; raise it (restart) for
+   long or wide tool runs.
+6. A 400 `invalid_request_error` from Anthropic about `cache_control`
+   (more than 4 markers, or a 1-hour marker after a 5-minute one) is the
+   client's markers, forwarded as written; the gateway adds none to a
+   request that has its own.
 
 ## Config reload failed
 

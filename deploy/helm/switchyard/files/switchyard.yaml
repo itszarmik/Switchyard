@@ -108,6 +108,9 @@ policies:
         enabled: true
         ttl: 24h
         scope: tenant
+    # Automatic Claude prompt-cache breakpoints: a write costs 1.25x input
+    # and pays off from the first read, as in multi-turn and agent traffic.
+    prompt_cache: { breakpoints: auto }
 
 budgets:
   # If the state Redis is down, keep serving (per-request caps still apply)

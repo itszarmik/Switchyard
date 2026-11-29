@@ -304,7 +304,10 @@ type (
 		Input       int64 `json:"input"`
 		CachedInput int64 `json:"cached_input"`
 		CacheWrite  int64 `json:"cache_write"`
-		Output      int64 `json:"output"`
+		// CacheWrite1h is Anthropic's 1-hour cache writes; cache_write
+		// is every other write.
+		CacheWrite1h int64 `json:"cache_write_1h"`
+		Output       int64 `json:"output"`
 	}
 	savingsJSON struct {
 		Routing usage.Money `json:"routing"`
@@ -326,7 +329,7 @@ func totals(t usage.Totals) totalsJSON {
 		Requests: t.Requests, Errors: t.Errors, UnpricedRequests: t.UnpricedRequests,
 		Tokens: tokensJSON{
 			Input: t.Tokens.Input, CachedInput: t.Tokens.CachedInput,
-			CacheWrite: t.Tokens.CacheWrite, Output: t.Tokens.Output,
+			CacheWrite: t.Tokens.CacheWrite, CacheWrite1h: t.Tokens.CacheWrite1h, Output: t.Tokens.Output,
 		},
 		CostUSD: t.CostUSD, BaselineCostUSD: t.BaselineCostUSD, OverheadUSD: t.OverheadUSD,
 		SavingsUSD:          savingsJSON{Routing: t.SavingsUSD.Routing, Cache: t.SavingsUSD.Cache, Net: t.SavingsUSD.Net},

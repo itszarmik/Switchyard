@@ -650,3 +650,36 @@ models:
 		}
 	})
 }
+
+// TestCachesAtBreakpoints: Anthropic deployments, and type openai ones
+// whose provider forwards cache_control, cache at breakpoints; plain
+// OpenAI-wire and Gemini ones cache implicitly.
+func TestCachesAtBreakpoints(t *testing.T) {
+	for _, tt := range []struct {
+		typ     string
+		forward bool
+		want    bool
+	}{
+		{"anthropic", false, true},
+		{"openai", true, true},
+		{"openai", false, false},
+		{"gemini", false, false},
+	} {
+		d := &Deployment{ProviderType: tt.typ, ForwardCacheControl: tt.forward}
+		if got := d.CachesAtBreakpoints(); got != tt.want {
+			t.Errorf("%s (forward %v): %v, want %v", tt.typ, tt.forward, got, tt.want)
+		}
+	}
+	cfg := &config.Config{
+		Providers: []config.Provider{{ID: "o", Type: "openai", ForwardCacheControl: true}},
+		Models:    []config.Model{{ID: "m", Type: config.ModelTypeChat, Deployments: []config.Deployment{{Provider: "o", UpstreamModel: "m"}}}},
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.Resolve("m@o")
+	if err != nil || !res.Candidates[0].CachesAtBreakpoints() {
+		t.Errorf("the catalog does not carry forward_cache_control: %v", err)
+	}
+}

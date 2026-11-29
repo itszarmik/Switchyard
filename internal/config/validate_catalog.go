@@ -203,9 +203,9 @@ func (st *loadState) validatePriceChanges(changes []PriceChange, path string) {
 		cp := indexPath(path, k)
 		fp := cp + ".from"
 		priceFailed := st.failed[cp+".input"] || st.failed[cp+".output"] ||
-			st.failed[cp+".cached_input"] || st.failed[cp+".cache_write"]
+			st.failed[cp+".cached_input"] || st.failed[cp+".cache_write"] || st.failed[cp+".cache_write_1h"]
 		if !c.Sets() && !priceFailed {
-			st.errorAt(cp, "sets no price; give at least one of input, output, cached_input and cache_write")
+			st.errorAt(cp, "sets no price; give at least one of input, output, cached_input, cache_write and cache_write_1h")
 		}
 		if st.failed[fp] {
 			continue
