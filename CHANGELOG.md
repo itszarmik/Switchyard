@@ -4,7 +4,11 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
-## Unreleased
+## v0.6.0 (2026-11-29)
+
+Adds OpenAI's Responses API (`POST /v1/responses`), stateless, on every
+provider: natively on OpenAI deployments, which keeps reasoning items and
+lets GPT-6 call tools, and through the chat pipeline elsewhere.
 
 ### Responses API (P13)
 
