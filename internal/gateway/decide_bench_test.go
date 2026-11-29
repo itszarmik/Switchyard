@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -114,20 +115,30 @@ func TestRouteLatencyP99(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	const runs = 1000
+	// Wall-clock percentiles also measure the rest of the machine (a
+	// parallel lint or test run), so, as TestDecideLatencyP99 does, take up
+	// to five rounds and pass on the first within the bound: a regression
+	// slows every round, a burst of load only some.
+	const runs, rounds = 1000, 5
 	times := make([]time.Duration, runs)
-	for i := range times {
-		start := time.Now()
-		_, e := g.current().route(ctx, EndpointChatCompletions, rr, &routed{})
-		times[i] = time.Since(start)
-		if e != nil {
-			t.Fatal(e)
+	var p99s []time.Duration
+	for round := range rounds {
+		for i := range times {
+			start := time.Now()
+			_, e := g.current().route(ctx, EndpointChatCompletions, rr, &routed{})
+			times[i] = time.Since(start)
+			if e != nil {
+				t.Fatal(e)
+			}
 		}
+		slices.Sort(times)
+		p50, p99 := times[runs/2], times[runs*99/100]
+		t.Logf("round %d: route over 200 deployments: p50 %v, p99 %v (bound %v)", round+1, p50, p99, bound)
+		if p99 <= bound {
+			return
+		}
+		p99s = append(p99s, p99)
+		runtime.GC()
 	}
-	slices.Sort(times)
-	p50, p99 := times[runs/2], times[runs*99/100]
-	t.Logf("route over 200 deployments: p50 %v, p99 %v (bound %v)", p50, p99, bound)
-	if p99 > bound {
-		t.Errorf("p99 = %v, want ≤ %v", p99, bound)
-	}
+	t.Errorf("p99 over %d rounds = %v, want ≤ %v in at least one", rounds, p99s, bound)
 }

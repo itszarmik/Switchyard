@@ -27,6 +27,13 @@ func (g *Gateway) Completions(ctx context.Context, ex Exchange) {
 	g.current().Completions(ctx, ex)
 }
 
+// Responses serves one POST /v1/responses request, OpenAI's Responses
+// API, statelessly: natively on deployments with capability responses,
+// else through the chat shim, on the snapshot in force when it starts.
+func (g *Gateway) Responses(ctx context.Context, ex Exchange) {
+	g.current().Responses(ctx, ex)
+}
+
 // Embeddings serves one POST /v1/embeddings request on the snapshot in
 // force when it starts. The provider may change, the model never does.
 func (g *Gateway) Embeddings(ctx context.Context, ex Exchange) {
@@ -43,14 +50,16 @@ func (g *Gateway) ListModels(ctx context.Context) []Model {
 }
 
 // Explain serves one POST /switchyard/v1/route/explain request: a dry run
-// of a chat completions request with the same body and headers, routed as
-// ChatCompletions would with the replica's live health and budget state.
+// of a chat completions request (or of a Responses request, for a body
+// with input and no messages) with the same body and headers, routed as
+// ChatCompletions (or Responses) would with the replica's live health and
+// budget state.
 // It calls no upstream, charges no budget and records no usage event.
 func (g *Gateway) Explain(ctx context.Context, ex Exchange) {
 	g.current().Explain(ctx, ex)
 }
 
-// ExplainRequest explains how the chat completions request body, with the
+// ExplainRequest explains how the chat completions (or Responses) request body, with the
 // request headers header, from the key keyID of tenant, would be routed:
 // the Explanation as indented JSON followed by a newline, or the error
 // ChatCompletions would answer with. It is the explain endpoint's answer;

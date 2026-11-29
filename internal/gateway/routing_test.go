@@ -228,6 +228,10 @@ func (x *recExchange) Send(data []byte) error {
 	x.res.events = append(x.res.events, string(data))
 	return nil
 }
+func (x *recExchange) SendEvent(name string, data []byte) error {
+	x.res.events = append(x.res.events, "event: "+name+"\n"+string(data))
+	return nil
+}
 func (x *recExchange) Done() error { x.res.events = append(x.res.events, "[DONE]"); return nil }
 
 // do serves body on the endpoint and returns what the client saw.

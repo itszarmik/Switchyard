@@ -71,6 +71,10 @@ type routeRequest struct {
 	stream    bool
 	// keep, if set, excludes deployments this endpoint cannot use.
 	keep func(d *catalog.Deployment) string
+	// extra, if set, gives the capabilities deployments have for this
+	// endpoint beyond their catalog lists (router.Input.Extra): only the
+	// Responses API sets it.
+	extra *router.ExtraCapabilities
 	// dryRun is set for the explain endpoint: no metrics are counted.
 	dryRun bool
 	// promptCache is set for a chat completion (not the legacy
@@ -258,6 +262,7 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 		Policy:               rt.eff,
 		BudgetRemainingMicro: remaining,
 		Keep:                 g.keeper(rr.keep),
+		Extra:                rr.extra,
 		Downgrade:            downgrade,
 	}
 	affinityInput(&in, &rt.pc, rr.chat)

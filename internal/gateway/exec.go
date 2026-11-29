@@ -619,7 +619,7 @@ func (g *snapshot) streamAttempt(ctx context.Context, ex Exchange, rec *record, 
 		} else {
 			rec.errorCode = codeUpstreamError
 			wstart := time.Now()
-			_ = ex.Send(streamErrorEvent(err))
+			sendStreamError(ex, conv, err)
 			rec.wroteClient(wstart)
 		}
 		return attempt{kind: kind, err: err, committed: true}

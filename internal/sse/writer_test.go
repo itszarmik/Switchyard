@@ -115,3 +115,32 @@ func TestWriterComment(t *testing.T) {
 		}
 	}
 }
+
+func TestWriterEvent(t *testing.T) {
+	tests := []struct {
+		name, event, data, want string
+	}{
+		{"named", "response.created", `{"a":1}`, "event: response.created\ndata: {\"a\":1}\n\n"},
+		{"multi-line data", "x", "a\nb", "event: x\ndata: a\ndata: b\n\n"},
+		{"line breaks removed from the name", "a\r\nb", "d", "event: ab\ndata: d\n\n"},
+		{"unnamed", "", "d", "data: d\n\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			flushes := 0
+			w := NewWriter(&buf, func() error { flushes++; return nil })
+			if err := w.WriteEvent(tt.event, []byte(tt.data)); err != nil {
+				t.Fatal(err)
+			}
+			if got := buf.String(); got != tt.want || flushes != 1 {
+				t.Errorf("wrote %q (%d flushes), want %q", got, flushes, tt.want)
+			}
+			// The reader rebuilds the event exactly.
+			ev, err := NewReader(strings.NewReader(buf.String()), ReaderOptions{}).Next()
+			if err != nil || ev.Type != strings.NewReplacer("\r", "", "\n", "").Replace(tt.event) || string(ev.Data) != tt.data {
+				t.Errorf("read back %+v, %v", ev, err)
+			}
+		})
+	}
+}

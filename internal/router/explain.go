@@ -109,8 +109,9 @@ type CandidateInfo struct {
 	// ranking; 0 (omitted) for an ineligible one.
 	Rank int `json:"rank,omitempty"`
 	// Notes flag estimates that used a fallback (NoteNoQualityPrior,
-	// NoteNoLatency, NotePricingUnknown) and the prompt cache's part in
-	// the cost (NotePromptCacheWarm, NoteCacheWrite).
+	// NoteNoLatency, NotePricingUnknown), the prompt cache's part in
+	// the cost (NotePromptCacheWarm, NoteCacheWrite), and capabilities
+	// the endpoint gave (NoteExtraCapabilities).
 	Notes []string `json:"notes,omitempty"`
 }
 
@@ -130,6 +131,11 @@ const (
 	// NoteCacheWrite: the request carries cache breakpoints on this
 	// deployment, so its uncached input is priced at cache_write.
 	NoteCacheWrite = "uncached input priced as a cache write"
+	// NoteExtraCapabilities prefixes the note of a candidate that met
+	// required capabilities its catalog list lacks through
+	// Input.Extra: the source, then the capabilities, such as
+	// "capabilities from the native Responses API: tools".
+	NoteExtraCapabilities = "capabilities from the "
 )
 
 // round4 rounds v to 4 decimal places for display.

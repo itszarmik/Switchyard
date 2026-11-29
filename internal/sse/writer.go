@@ -13,7 +13,7 @@ const doneData = "[DONE]"
 // Flush method matches it.
 type Flusher func() error
 
-// Writer writes data events and flushes each one. It is not safe for
+// Writer writes data events, optionally named, and flushes each one. It is not safe for
 // concurrent use.
 type Writer struct {
 	w     io.Writer
@@ -33,6 +33,32 @@ func NewWriter(w io.Writer, flush Flusher) *Writer {
 // "\n" separators.
 func (w *Writer) WriteData(data []byte) error {
 	w.buf.Reset()
+	w.data(data)
+	return w.send()
+}
+
+// WriteEvent writes one named event, "event: <name>\n" followed by the
+// data field(s) as WriteData writes them, and flushes it. The Responses
+// API streams named events. Line breaks in name are removed, so it stays
+// one field; an empty name writes a plain data event.
+func (w *Writer) WriteEvent(name string, data []byte) error {
+	w.buf.Reset()
+	if name != "" {
+		w.buf.WriteString("event: ")
+		for i := 0; i < len(name); i++ {
+			if c := name[i]; c != '\r' && c != '\n' {
+				w.buf.WriteByte(c)
+			}
+		}
+		w.buf.WriteByte('\n')
+	}
+	w.data(data)
+	return w.send()
+}
+
+// data appends the data field(s) of payload and the blank line that ends
+// the event.
+func (w *Writer) data(data []byte) {
 	for {
 		i := bytes.IndexAny(data, "\r\n")
 		if i < 0 {
@@ -46,7 +72,6 @@ func (w *Writer) WriteData(data []byte) error {
 	}
 	w.field(data)
 	w.buf.WriteByte('\n')
-	return w.send()
 }
 
 // WriteDone writes the "data: [DONE]" event that ends an OpenAI stream.

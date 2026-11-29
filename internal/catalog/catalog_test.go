@@ -535,7 +535,7 @@ func TestDroppableVocabulary(t *testing.T) {
 			t.Errorf("%s.AlwaysDropped() = %v", c, c.AlwaysDropped())
 		}
 	}
-	if len(schema.Vocabulary()) != 16 || schema.Capability("telepathy").Known() {
+	if len(schema.Vocabulary()) != 17 || schema.Capability("telepathy").Known() {
 		t.Errorf("vocabulary = %v", schema.Vocabulary())
 	}
 }

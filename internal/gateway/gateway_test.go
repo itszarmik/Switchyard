@@ -342,6 +342,10 @@ func (f *fakeExchange) Send(data []byte) error {
 	f.add("send " + string(data))
 	return f.fail("send " + string(data))
 }
+func (f *fakeExchange) SendEvent(name string, data []byte) error {
+	f.add("event " + name + " " + string(data))
+	return f.fail("event " + name + " " + string(data))
+}
 func (f *fakeExchange) Done() error { f.add("done"); return f.fail("done") }
 
 func (f *fakeExchange) fail(call string) error {

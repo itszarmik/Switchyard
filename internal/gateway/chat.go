@@ -160,8 +160,8 @@ func chatRoute(ex Exchange, rec *record, req *schema.ChatRequest, size int) rout
 }
 
 // chatTry returns the attempt function of a chat request. conv, when set,
-// translates the response for the client (the completions shim); it is
-// nil for chat completions, which are forwarded as is.
+// translates the response for the client (the completions and Responses
+// shims); it is nil for chat completions, which are forwarded as is.
 func (g *snapshot) chatTry(ex Exchange, rec *record, req *schema.ChatRequest, conv converter) tryFunc {
 	return func(ctx context.Context, e *planEntry, info *Info) attempt {
 		d := e.d
@@ -191,12 +191,25 @@ func (g *snapshot) chatTry(ex Exchange, rec *record, req *schema.ChatRequest, co
 	}
 }
 
-// converter translates a successful upstream response, and each stream
-// chunk, into what the client gets. A chunk that translates to nothing is
-// skipped.
+// converter translates a successful upstream answer into what the client
+// gets, for an endpoint whose wire format is not the upstream's (the legacy
+// completions shim, and the Responses API's two paths). Without one, the
+// answer is forwarded as is: a chat stream ends with [DONE], and a failure
+// after the commit with streamErrorEvent.
+//
+// A converter writes the stream itself, so it may be stateful: it is made
+// per request, and only one attempt ever reaches the stream, since nothing
+// is retried after the commit.
 type converter interface {
+	// response translates a non-streaming answer.
 	response(body []byte) ([]byte, error)
-	chunk(c *schema.ChatChunk) ([]byte, bool)
+	// chunk writes what one stream chunk becomes: zero or more events.
+	chunk(ex Exchange, c *schema.ChatChunk) error
+	// finish ends a stream that completed, in place of [DONE].
+	finish(ex Exchange) error
+	// fail ends a stream that failed with err after the commit, in place
+	// of streamErrorEvent.
+	fail(ex Exchange, err error) error
 }
 
 // pump commits the stream, unless keep-alives already did, and forwards
@@ -222,7 +235,13 @@ func pump(ex Exchange, rec *record, s providers.Stream, info Info, wantUsage boo
 		switch {
 		case errors.Is(err, io.EOF):
 			start := time.Now()
-			if ex.Done() != nil {
+			var derr error
+			if conv != nil {
+				derr = conv.finish(ex)
+			} else {
+				derr = ex.Done()
+			}
+			if derr != nil {
 				rec.errorCode = codeClientGone
 			}
 			rec.wroteClient(start)
@@ -235,7 +254,7 @@ func pump(ex Exchange, rec *record, s providers.Stream, info Info, wantUsage boo
 			} else {
 				rec.errorCode = codeUpstreamError
 				start := time.Now()
-				_ = ex.Send(streamErrorEvent(err))
+				sendStreamError(ex, conv, err)
 				rec.wroteClient(start)
 			}
 			return kind, err
@@ -257,15 +276,12 @@ func pump(ex Exchange, rec *record, s providers.Stream, info Info, wantUsage boo
 		}
 		rec.outBytes += text
 		rec.collectShadowChunk(chunk)
-		data := chunk.Raw
-		if conv != nil {
-			var keep bool
-			if data, keep = conv.chunk(chunk); !keep {
-				continue
-			}
-		}
 		start := time.Now()
-		err = ex.Send(data)
+		if conv != nil {
+			err = conv.chunk(ex, chunk)
+		} else {
+			err = ex.Send(chunk.Raw)
+		}
 		rec.wroteClient(start)
 		if err != nil {
 			// The client is gone; closing the stream cancels the upstream.
@@ -273,6 +289,17 @@ func pump(ex Exchange, rec *record, s providers.Stream, info Info, wantUsage boo
 			return providers.KindCanceled, clientGone(err)
 		}
 	}
+}
+
+// sendStreamError ends a committed stream that failed with err: through
+// conv, when set, else with streamErrorEvent. A write error is ignored:
+// the stream is over either way.
+func sendStreamError(ex Exchange, conv converter, err error) {
+	if conv != nil {
+		_ = conv.fail(ex, err)
+		return
+	}
+	_ = ex.Send(streamErrorEvent(err))
 }
 
 // clientGone is the error of a stream whose client went away, after a

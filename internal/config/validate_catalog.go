@@ -12,7 +12,8 @@ import (
 
 // Model types.
 const (
-	// ModelTypeChat serves /v1/chat/completions and /v1/completions.
+	// ModelTypeChat serves /v1/chat/completions, /v1/completions and
+	// /v1/responses.
 	ModelTypeChat = "chat"
 	// ModelTypeEmbedding serves /v1/embeddings.
 	ModelTypeEmbedding = "embedding"
@@ -46,6 +47,7 @@ var chatOnlyCapabilities = map[schema.Capability]bool{
 	schema.CapTemperature2: true,
 	schema.CapPenalties:    true,
 	schema.CapCompletions:  true,
+	schema.CapResponses:    true,
 	schema.CapSampling:     true,
 	schema.CapForcedTools:  true,
 }

@@ -202,11 +202,7 @@ func upstreamError(err error) *Error {
 // streamErrorEvent is the data payload sent when a committed stream fails.
 // The OpenAI SDKs raise it as an API error.
 func streamErrorEvent(err error) []byte {
-	msg := "The upstream provider failed mid-stream."
-	var pe *providers.Error
-	if errors.As(err, &pe) {
-		msg = fmt.Sprintf("The upstream provider failed mid-stream: %s.", pe.Message)
-	}
+	msg := streamFailure(err)
 	var ev struct {
 		Error struct {
 			Message string `json:"message"`
@@ -219,4 +215,14 @@ func streamErrorEvent(err error) []byte {
 	ev.Error.Code = codeUpstreamError
 	data, _ := json.Marshal(ev) // only strings; cannot fail
 	return data
+}
+
+// streamFailure is the client message of a stream that failed with err
+// after the commit. It holds only the adapter's own message.
+func streamFailure(err error) string {
+	var pe *providers.Error
+	if errors.As(err, &pe) {
+		return fmt.Sprintf("The upstream provider failed mid-stream: %s.", pe.Message)
+	}
+	return "The upstream provider failed mid-stream."
 }

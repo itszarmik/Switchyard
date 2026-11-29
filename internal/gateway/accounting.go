@@ -666,16 +666,57 @@ func choicesOutputBytes(choices []json.RawMessage) int64 {
 func responseOutputBytes(body []byte) int64 {
 	var r struct {
 		Choices []json.RawMessage `json:"choices"`
+		Object  string            `json:"object"`
+		Output  []struct {
+			Content []struct {
+				Text    string `json:"text"`
+				Refusal string `json:"refusal"`
+			} `json:"content"`
+			Arguments string `json:"arguments"`
+		} `json:"output"`
 	}
 	if json.Unmarshal(body, &r) != nil {
 		return int64(len(body))
 	}
+	if r.Choices == nil && r.Object == responseObject {
+		// A native Responses answer: its text, refusals and arguments.
+		var n int64
+		for _, it := range r.Output {
+			n += int64(len(it.Arguments))
+			for _, c := range it.Content {
+				n += int64(len(c.Text) + len(c.Refusal))
+			}
+		}
+		return n
+	}
 	return choicesOutputBytes(r.Choices)
 }
 
-// chunkOutputBytes returns the bytes of output text in a stream chunk.
+// chunkOutputBytes returns the bytes of output text in a stream chunk. A
+// native Responses event (named) is not a chat chunk: its text, refusal and
+// arguments deltas count instead.
 func chunkOutputBytes(c *schema.ChatChunk) int64 {
+	if c.Event != "" {
+		return responsesDeltaBytes(c)
+	}
 	return choicesOutputBytes(c.Choices)
+}
+
+// responsesDeltaBytes returns the bytes of output in a Responses delta
+// event, or 0 for any other event.
+func responsesDeltaBytes(c *schema.ChatChunk) int64 {
+	switch c.Event {
+	case eventTextDelta, eventRefusalDelta, eventArgumentsDelta:
+	default:
+		return 0
+	}
+	var d struct {
+		Delta string `json:"delta"`
+	}
+	if json.Unmarshal(c.Raw, &d) != nil {
+		return 0
+	}
+	return int64(len(d.Delta))
 }
 
 // budgetUtilizationDesc describes the utilization gauge.

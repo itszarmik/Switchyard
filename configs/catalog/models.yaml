@@ -56,6 +56,12 @@ models:
   #     a tool call.
   #   - n, seed, penalties: not documented for GPT-6.
   #   - completions: the model pages mark v1/completions as not supported.
+  # responses is listed: OpenAI's primary API, served natively (the client's
+  # Responses body forwarded as is) for POST /v1/responses. It also means
+  # the Responses API's function tools: on /v1/responses a deployment with
+  # it counts as having tools, parallel_tools and forced_tools, so GPT-6
+  # takes function-calling Responses requests while chat completions with
+  # tools still never reach it. Every other capability is as listed here.
   # json_mode is listed because the Chat Completions reference documents
   # response_format json_object without a per-model restriction; the model
   # pages themselves list only "structured outputs" (json_schema).
@@ -64,7 +70,7 @@ models:
   - id: gpt-6-luna
     context_window: 1050000   # maximum input is 922,000 of these
     max_output_tokens: 128000
-    capabilities: [streaming, stream_usage, vision, json_mode, json_schema, prompt_caching]
+    capabilities: [streaming, stream_usage, vision, json_mode, json_schema, responses, prompt_caching]
     quality: { general: 0.26 }   # starting estimate: AA index 18 (medium)
     deployments:
       - provider: openai
@@ -84,7 +90,7 @@ models:
   - id: gpt-6.1-sol
     context_window: 1050000   # maximum input is 922,000 of these
     max_output_tokens: 128000
-    capabilities: [streaming, stream_usage, vision, json_mode, json_schema, prompt_caching]
+    capabilities: [streaming, stream_usage, vision, json_mode, json_schema, responses, prompt_caching]
     quality: { general: 0.66 }   # starting estimate: AA index 46 (medium)
     deployments:
       - provider: openai
@@ -103,7 +109,7 @@ models:
   - id: gpt-6-astra
     context_window: 1050000   # maximum input is 922,000 of these
     max_output_tokens: 128000
-    capabilities: [streaming, stream_usage, vision, json_mode, json_schema, prompt_caching]
+    capabilities: [streaming, stream_usage, vision, json_mode, json_schema, responses, prompt_caching]
     quality: { general: 0.79 }   # starting estimate: AA index 55 (high; no documented default)
     deployments:
       - provider: openai

@@ -1,7 +1,8 @@
 // Package openaiapi serves the OpenAI-compatible /v1 endpoints over HTTP:
-// POST /v1/chat/completions and POST /v1/completions (JSON and SSE),
-// POST /v1/embeddings and GET /v1/models; and the routing dry run that
-// takes the same requests, POST /switchyard/v1/route/explain.
+// POST /v1/chat/completions, POST /v1/completions and POST /v1/responses
+// (JSON and SSE), POST /v1/embeddings and GET /v1/models; the stateless
+// answers to the Responses API's stored-response routes; and the routing
+// dry run that takes chat requests, POST /switchyard/v1/route/explain.
 //
 // The handlers own the HTTP details (reading the body, the response and
 // X-Switchyard-* headers, the OpenAI error envelope, SSE framing and
@@ -89,12 +90,44 @@ func Routes(gw *gateway.Gateway, opts Options) []Route {
 	post := func(endpoint string, serve func(context.Context, gateway.Exchange)) Route {
 		return Route{Pattern: "POST " + endpoint, Endpoint: endpoint, Handler: pipelineHandler{serve: serve, opts: opts}}
 	}
-	return []Route{
+	routes := []Route{
 		post(gateway.EndpointChatCompletions, gw.ChatCompletions),
 		post(gateway.EndpointCompletions, gw.Completions),
+		post(gateway.EndpointResponses, gw.Responses),
 		post(gateway.EndpointEmbeddings, gw.Embeddings),
 		post(gateway.EndpointExplain, gw.Explain),
 		{Pattern: "GET " + gateway.EndpointModels, Endpoint: gateway.EndpointModels, Handler: modelsHandler{gw: gw}},
+	}
+	return append(routes, statelessRoutes()...)
+}
+
+// codeUnsupportedEndpoint is the error code of the Responses API routes
+// the gateway does not serve.
+const codeUnsupportedEndpoint = "unsupported_endpoint"
+
+// statelessRoutes answer the Responses API's routes that need stored
+// responses with a 404 that says why: Switchyard stores none, so there is
+// nothing to retrieve, delete, list or cancel. Clients keep state
+// themselves, replaying output items as input. Token counting
+// (input_tokens) is not served either. Like every /v1 route they require
+// authentication, so they reveal nothing to an unknown caller; each has
+// its own endpoint label.
+func statelessRoutes() []Route {
+	stored := "Switchyard does not store responses, so it cannot %s one. Send the whole conversation as input instead, replaying earlier output items."
+	route := func(method, path, message string) Route {
+		h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			apierror.Write(w, http.StatusNotFound, apierror.TypeInvalidRequest, codeUnsupportedEndpoint, message)
+		})
+		return Route{Pattern: method + " " + path, Endpoint: path, Handler: h}
+	}
+	byID := gateway.EndpointResponses + "/{id}"
+	return []Route{
+		route(http.MethodGet, byID, fmt.Sprintf(stored, "retrieve")),
+		route(http.MethodDelete, byID, fmt.Sprintf(stored, "delete")),
+		route(http.MethodGet, byID+"/input_items", fmt.Sprintf(stored, "list the input items of")),
+		route(http.MethodPost, byID+"/cancel", fmt.Sprintf(stored, "cancel")),
+		route(http.MethodPost, gateway.EndpointResponses+"/input_tokens",
+			"Switchyard does not serve /v1/responses/input_tokens. The usage of each response reports its input tokens."),
 	}
 }
 
@@ -239,6 +272,12 @@ func (e *exchange) StartStream(info gateway.Info) error {
 func (e *exchange) Send(data []byte) error {
 	e.setWriteDeadline()
 	return e.sw.WriteData(data)
+}
+
+// SendEvent implements gateway.Exchange.
+func (e *exchange) SendEvent(name string, data []byte) error {
+	e.setWriteDeadline()
+	return e.sw.WriteEvent(name, data)
 }
 
 // Comment implements gateway.Exchange.

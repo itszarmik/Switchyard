@@ -13,8 +13,9 @@ import (
 const EndpointExplain = "/switchyard/v1/route/explain"
 
 // Explain serves one POST /switchyard/v1/route/explain request: a dry run
-// of a chat completions request with the same body and headers. It routes
-// the request as ChatCompletions would, with the replica's live health and
+// of a chat completions request with the same body and headers, or of a
+// Responses request when the body is one (it has input and no messages).
+// It routes the request as ChatCompletions (or Responses) would, with the replica's live health and
 // budget state, and answers 200 with the router's Explanation as indented
 // JSON (see ExplainRequest). It calls no upstream, charges no budget and
 // records no usage event; a request ChatCompletions would reject before
@@ -43,7 +44,7 @@ func (g *snapshot) Explain(ctx context.Context, ex Exchange) {
 	ex.Respond(routeInfo(rt), http.StatusOK, data)
 }
 
-// ExplainRequest explains how the chat completions request body, with the
+// ExplainRequest explains how the chat completions (or Responses) request body, with the
 // request headers header, from the key keyID of tenant, would be routed:
 // the Explanation as indented JSON followed by a newline, or the error
 // ChatCompletions would answer with. It is the explain endpoint's answer;
@@ -62,19 +63,43 @@ func (g *snapshot) explain(ctx context.Context, tenant, keyID string, header htt
 	if !ok {
 		return nil, nil, invalidTags()
 	}
-	req, err := schema.DecodeChatRequest(body)
-	if err != nil {
-		return nil, nil, invalidRequest(err)
-	}
-	if _, e := g.requestTimeout(header); e != nil {
-		return nil, nil, e
-	}
 	ex := &headerOnly{h: header}
 	rec := &record{tenant: tenant, keyID: keyID, tags: tags}
-	rr := chatRoute(ex, rec, req, len(body))
+	var rr routeRequest
+	endpoint := EndpointChatCompletions
+	var shimErr *schema.RequestError
+	if schema.IsResponsesBody(body) {
+		// A Responses body is explained as POST /v1/responses routes it,
+		// capability view included (see responsesRoute).
+		req, err := schema.DecodeResponsesRequest(body)
+		if err != nil {
+			return nil, nil, invalidRequest(err)
+		}
+		chat, serr, terr := req.ChatRequest()
+		if terr != nil {
+			return nil, nil, invalidRequest(terr)
+		}
+		if _, e := g.requestTimeout(header); e != nil {
+			return nil, nil, e
+		}
+		endpoint, shimErr = EndpointResponses, serr
+		rr = g.responsesRoute(ex, rec, req, chat, serr)
+	} else {
+		req, err := schema.DecodeChatRequest(body)
+		if err != nil {
+			return nil, nil, invalidRequest(err)
+		}
+		if _, e := g.requestTimeout(header); e != nil {
+			return nil, nil, e
+		}
+		rr = chatRoute(ex, rec, req, len(body))
+	}
 	rr.dryRun = true
-	rt, e := g.route(ctx, EndpointChatCompletions, &rr, &routed{})
+	rt, e := g.route(ctx, endpoint, &rr, &routed{})
 	if e != nil {
+		if shimErr != nil && e.Code == codeNoEligible {
+			e = invalidRequest(shimErr)
+		}
 		return nil, rt, e
 	}
 	var b bytes.Buffer

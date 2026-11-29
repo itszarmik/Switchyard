@@ -54,6 +54,7 @@ const (
 	EndpointChatCompletions = "/v1/chat/completions"
 	EndpointCompletions     = "/v1/completions"
 	EndpointEmbeddings      = "/v1/embeddings"
+	EndpointResponses       = "/v1/responses"
 	EndpointModels          = "/v1/models"
 )
 
@@ -546,6 +547,9 @@ type Exchange interface {
 	Comment(text string) error
 	// Send writes one SSE data event and flushes it.
 	Send(data []byte) error
+	// SendEvent writes one named SSE event ("event: name", then the data)
+	// and flushes it, for the Responses API's streams.
+	SendEvent(name string, data []byte) error
 	// Done writes the final data: [DONE] event.
 	Done() error
 }

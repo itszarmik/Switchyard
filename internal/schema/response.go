@@ -75,6 +75,10 @@ type ChatChunk struct {
 	Error json.RawMessage `json:"error"`
 	// Raw is the data payload exactly as the upstream sent it.
 	Raw []byte `json:"-"`
+	// Event is the SSE event name, for a stream of named events (a native
+	// Responses API stream); it is empty for chat and legacy completion
+	// streams, whose events are unnamed.
+	Event string `json:"-"`
 }
 
 // ParseChatChunk decodes a chat.completion.chunk payload and keeps data as

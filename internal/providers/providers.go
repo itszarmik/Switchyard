@@ -113,6 +113,34 @@ type CompletionRequest struct {
 	NoStreamUsage bool
 }
 
+// Responder is implemented by adapters that can serve the Responses API
+// (/v1/responses) natively. Deployments of other adapters are served
+// through the gateway's chat shim.
+type Responder interface {
+	// Responses sends a non-streaming Responses request, with the same
+	// contract as Adapter.Chat. Response.Usage is the response's usage,
+	// normalized (see schema.ResponsesUsage).
+	Responses(ctx context.Context, req *ResponsesRequest) (*Response, error)
+	// ResponsesStream sends a streaming Responses request, with the same
+	// contract as Adapter.ChatStream. Its chunks are the upstream's named
+	// events, with only Event and Raw set. It ends (io.EOF) after the
+	// terminal event, response.completed, response.incomplete or
+	// response.failed, whose usage Usage returns; an upstream that ends
+	// the stream before one has failed, and so has one that sends an
+	// error event.
+	ResponsesStream(ctx context.Context, req *ResponsesRequest) (Stream, error)
+}
+
+// ResponsesRequest is one native Responses API call.
+type ResponsesRequest struct {
+	// Responses is the client's request.
+	Responses *schema.ResponsesRequest
+	// UpstreamModel replaces the request's model field.
+	UpstreamModel string
+	// Header holds the client's request headers, as in Request.
+	Header http.Header
+}
+
 // Embedder is implemented by adapters whose provider serves /v1/embeddings.
 // A deployment whose adapter is not an Embedder cannot serve embeddings.
 type Embedder interface {
@@ -148,8 +176,9 @@ type Response struct {
 
 // Stream is a streaming upstream answer. It is not safe for concurrent use.
 type Stream interface {
-	// Next returns the next chunk. It returns io.EOF after the upstream's
-	// [DONE] event, and an *Error on any failure.
+	// Next returns the next chunk. It returns io.EOF once the stream has
+	// ended (after the upstream's [DONE] event, or a Responses stream's
+	// terminal event), and an *Error on any failure.
 	Next() (*schema.ChatChunk, error)
 	// Usage returns the last usage the stream reported, or nil if none has
 	// arrived (yet).
@@ -345,6 +374,11 @@ type Error struct {
 	// envelope without the provider key. It is never set for KindAuth,
 	// whose body may echo parts of our credential.
 	Body []byte
+	// Event is, for a Responses stream that failed with the upstream's
+	// own error event, that event's data, scrubbed like Body (no
+	// provider key; canonical encoding), for relaying to the client in
+	// place of the gateway's own error event. It is never logged.
+	Event []byte
 	// Err is the underlying cause, if any. It may contain URLs (never
 	// credentials) and is meant for logs, not clients.
 	Err error

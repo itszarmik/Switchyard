@@ -430,6 +430,16 @@ type Ranking struct {
 // With no eligible candidate, Rank returns a *NoEligibleError with an
 // Exclusion for every candidate.
 func (c *Catalog) Rank(res Resolution, required schema.CapabilitySet, estIn, estOut int64, drop bool) (Ranking, error) {
+	return c.RankWith(res, required, estIn, estOut, drop, nil)
+}
+
+// RankWith is Rank with extra, when not nil, giving the capabilities a
+// candidate has for this request beyond its catalog list: an endpoint that
+// a deployment serves natively can satisfy requirements its Chat
+// Completions capabilities do not (the Responses API's function tools on
+// GPT-6). A capability extra returns counts as the deployment's own for the
+// hard filter, so it is neither missing nor dropped.
+func (c *Catalog) RankWith(res Resolution, required schema.CapabilitySet, estIn, estOut int64, drop bool, extra func(*Deployment) schema.CapabilitySet) (Ranking, error) {
 	estIn, estOut = max(estIn, 0), max(estOut, 0)
 	// The context the request needs. Both estimates are non-negative, so
 	// a negative sum overflowed: the need saturates instead of wrapping
@@ -442,12 +452,17 @@ func (c *Catalog) Rank(res Resolution, required schema.CapabilitySet, estIn, est
 	var out Ranking
 	for _, d := range res.Candidates {
 		var lacks, dropped []schema.Capability
+		var more schema.CapabilitySet
+		if extra != nil {
+			more = extra(d)
+		}
+		has := func(c schema.Capability) bool { return d.Capabilities.Has(c) || more.Has(c) }
 		// Without sampling, temperature is removed anyway, so a need for
 		// temperature_2 goes with it.
-		noSampling := required.Has(schema.CapSampling) && !d.Capabilities.Has(schema.CapSampling)
+		noSampling := required.Has(schema.CapSampling) && !has(schema.CapSampling)
 		for _, c := range need {
 			switch {
-			case d.Capabilities.Has(c):
+			case has(c):
 			case c.AlwaysDropped(),
 				drop && c.Droppable(),
 				noSampling && c == schema.CapTemperature2:

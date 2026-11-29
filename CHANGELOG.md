@@ -4,6 +4,58 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
+## Unreleased
+
+### Responses API (P13)
+
+- New endpoint `POST /v1/responses`, OpenAI's Responses API (the one its
+  Agents SDK uses), served statelessly on every provider. The request is
+  routed as its chat translation, so capabilities, policies, the assessor,
+  budgets, fallback, retries and prompt-cache affinity apply as for chat
+  completions; there is no response cache for it yet.
+- Each attempt takes one of two paths, and a fallback may mix them.
+  Natively, an OpenAI-wire deployment with the new `responses` capability
+  gets the client's body as is, with `model` replaced and `store` forced
+  to `false`, and its JSON or named-event stream is passed through; usage
+  is read from `input_tokens` and `output_tokens`. Every other deployment
+  is served through the chat shim (`X-Switchyard-Shim: chat`): input items,
+  function tools, `tool_choice`, `text.format`, reasoning effort and limits
+  are translated to chat, and the answer comes back as a Responses object
+  or the documented event stream (`response.created` …
+  `response.completed`, no `[DONE]`; `response.failed` when the stream
+  breaks). DESIGN §5.1 has the mapping tables.
+- Stateless: `previous_response_id`, `conversation`, `item_reference` input
+  items, `background: true` and reusable `prompt`s get 400
+  `unsupported_parameter` naming the parameter, and `GET`/`DELETE
+  /v1/responses/{id}`, `input_items`, `cancel` and `input_tokens` get 404
+  `unsupported_endpoint` (behind authentication like every `/v1` route).
+  Built-in tools, `custom` and `namespace` tools, `input_file`, images by
+  `file_id`, `truncation: auto`, `tool_choice` `allowed_tools` and other
+  `include` values have no chat equivalent: such a request is planned on
+  native deployments only, and gets 400 `unsupported_parameter` when there
+  is none.
+- **Shipped catalog:** the GPT-6 models (Luna, Sol, Astra) list the new
+  `responses` capability, in `configs/catalog/models.yaml` and the Helm
+  chart's copy. The capability includes the Responses API's function
+  tools: on `/v1/responses` a native deployment counts as having `tools`,
+  `parallel_tools` and `forced_tools` (a per-endpoint capability view in
+  the router, noted in the routing explanation), so GPT-6 serves
+  function-calling Responses requests while chat completions with tools
+  still never reach it. Other capabilities stay as listed.
+- The usage event, the access-log line and the metrics carry the endpoint
+  `/v1/responses`, and a Responses request costs what its chat equivalent
+  costs. No migration is needed.
+- The explain endpoint and `switchyard route explain` take Responses bodies
+  (with `input` and no `messages`) and explain them as `/v1/responses`
+  routes them. Routing estimates a Responses request at least as what a
+  native deployment is sent (replayed encrypted reasoning excluded,
+  `input_file` data counted), and image parts require `vision`. Client
+  `cache_control` markers reach Claude through the shim and are removed
+  from native bodies, as on chat. A native upstream's `error` event is
+  relayed, scrubbed.
+- The SSE writer and the gateway's exchange gain named events; the
+  fake upstream serves `/v1/responses` (JSON and named-event streams).
+
 ## v0.5.0 (2026-11-29)
 
 Makes routing prompt-cache-aware, so long system prompts, tool definitions

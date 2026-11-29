@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Design approved. **P0–P12 complete** (P8 was done ahead of P6/P7 at the user's request). v0.1.0 released on 2026-11-19 and v0.2.0 (the Helm chart) on 2026-11-21 and v0.3.0 (dated catalog prices) on 2026-11-23 and v0.4.0 (the native Gemini adapter) on 2026-11-26 and v0.5.0 (prompt-cache-aware routing) on 2026-11-29 (github.com/itszarmik/Switchyard); CI and the release workflow pass on GitHub. The live smoke tests, a live judge-quality check, a live semantic-cache check (`make semantic-eval`) and a quickstart with a real provider key have not run yet (no provider keys on the build machine). |
+| Status | Design approved. **P0–P12 complete; P13 (Responses API) in progress** (P8 was done ahead of P6/P7 at the user's request). v0.1.0 released on 2026-11-19 and v0.2.0 (the Helm chart) on 2026-11-21 and v0.3.0 (dated catalog prices) on 2026-11-23 and v0.4.0 (the native Gemini adapter) on 2026-11-26 and v0.5.0 (prompt-cache-aware routing) on 2026-11-29 (github.com/itszarmik/Switchyard); CI and the release workflow pass on GitHub. The live smoke tests, a live judge-quality check, a live semantic-cache check (`make semantic-eval`) and a quickstart with a real provider key have not run yet (no provider keys on the build machine). |
 | Version | 0.1, 2026-11-09 |
 | Companion | [DESIGN.md](DESIGN.md) |
 
@@ -62,6 +62,7 @@
 | P10 | Dated catalog prices | S | P4 |
 | P11 | Native Gemini adapter | L | P2, P10 |
 | P12 | Prompt-cache-aware routing | L | P5, P11 |
+| P13 | Responses API (stateless) | L | P12 |
 
 Sizes are relative (S < M < L), not calendar estimates.
 
@@ -784,6 +785,51 @@ All ten criteria pass with automated tests. Key ones: through the binary, `TestP
 
 **Released** as v0.5.0 on 2026-11-29: CI passed on the P12 commit (05fa33d) and the release commit (a79091e), the release workflow's check job passed first time, and `make test-integration` (Postgres and Redis) passed locally after the review fixes.
 
+## P13: Responses API (stateless)
+
+**Goal:** serve `POST /v1/responses`, OpenAI's primary API and the one its Agents SDK uses, on every provider, with the gateway's routing, policies, budgets, fallback, prompt-cache affinity and accounting. Today the path is a 404. Research: scratchpad p13/responses-research.md (official docs, 2026-11-29).
+
+**Decisions (2026-11-29)**
+
+- **Stateless only.** Switchyard stores no responses: `previous_response_id`, `conversation`, `item_reference` input items and `background` get a 400 naming the parameter, and `GET`/`DELETE /v1/responses/{id}`, `input_items`, `cancel` and `input_tokens` get a 404 that says the gateway is stateless. Clients replay their output items, which the Responses docs prescribe for `store: false`.
+- **Two paths, chosen per attempt like the completions shim.**
+  - **Native:** an OpenAI deployment with the new `responses` capability gets the client's body as is, with `model` rewritten and `store` forced to `false` (a fallback could never continue stored state). Its JSON and its named SSE events pass through, and usage is read from Responses' `input_tokens`/`output_tokens`. This keeps reasoning items (`encrypted_content`), and tool calls with reasoning on GPT-5.4 and later, which Chat Completions refuses.
+  - **Shim:** every other deployment gets the request translated to a chat request, and the chat answer or stream is translated back into a Responses object or event stream. `X-Switchyard-Shim: chat` marks it.
+- **Routing reads the translated chat request** for every attempt, so capabilities, policies, assessment, budgets and prompt-cache affinity work unchanged, and fallback may mix native and shim attempts.
+- **Refused on the shim** (400 `unsupported_parameter`, unless a native deployment serves the request): built-in tools (web search, file search, computer use, code interpreter, MCP, image generation, shell and the rest), `custom` and `namespace` tools, `input_file`, `truncation: auto`, `tool_choice` `allowed_tools`, and `include` values other than `reasoning.encrypted_content` and `message.output_text.logprobs`. Reusable `prompt` is refused everywhere: OpenAI shuts it down on 2026-11-30.
+- **Reasoning items** in the input are forwarded natively and dropped on the shim (no other provider can read OpenAI's encrypted reasoning). The shim returns none.
+- **No response cache** for `/v1/responses` in this phase (as for legacy completions); prompt-cache affinity applies.
+
+**Scope**
+
+- The endpoint, its translation both ways (JSON and streams), the native path in the openai adapter (JSON, named-event streams, usage), the SSE writer's named events, stateless 400s and 404s.
+- The `responses` capability; shipped catalog: the GPT-6 OpenAI deployments.
+- A native `/v1/responses` in test/fakeupstream (JSON and stream); conformance tests through the binary with the official `openai-go` SDK's Responses client.
+- Docs: README, DESIGN (API table, mapping tables, decision D20), configuration reference if anything changes, CHANGELOG.
+- **Deferred:** the response cache for `/v1/responses`, `input_file` on the shim, reasoning summaries from other providers, and `/v1/responses/input_tokens`.
+
+**Acceptance** (written 2026-11-29)
+
+- [x] The official `openai-go` Responses client works through the binary against OpenAI-native, Anthropic and Gemini deployments (fakes): a text answer, structured output, and a two-turn function-calling loop (`function_call` then `function_call_output`), each with and without streaming (the SDK's accumulator).
+- [x] Golden tests cover every row of the Responses mapping tables in DESIGN: input items, content parts, tools, `tool_choice`, `text.format`, reasoning, limits, the response object and usage.
+- [x] The shim's stream follows the documented event order and fields (`sequence_number`, `output_index`, `content_index`, `item_id`), for text, refusals and parallel tool calls; it ends with `response.completed` or `response.incomplete` and no `[DONE]`; an error after the stream starts ends it with `response.failed`.
+- [x] The native path forwards the body unchanged apart from `model` and `store: false` (a byte-level test), passes events through with their names, and charges the usage Responses reports.
+- [x] Stateless and unsupported features get the documented 400 or 404 with the parameter named, and a request only a native deployment can serve is planned on native deployments only.
+- [x] Accounting, logs and metrics carry `endpoint` `/v1/responses`, and a Responses request costs the same as the equivalent chat request.
+- [x] Policies, budgets, retries, fallback (including a native-to-shim fallback) and prompt-cache affinity apply, with tests.
+- [x] Docs as listed in Scope.
+- [x] `make check`, helm-lint, configdoc check, config validate and catalog lint pass.
+
+**Outcome (2026-11-29)**
+
+All nine criteria pass with automated tests. Through the binary, `TestAcceptanceResponses` runs the official `openai-go` v3.98.0 Responses client against an OpenAI-native deployment (fakeupstream's new `/v1/responses`), Claude and Gemini: a text answer, `json_schema` structured output and a two-turn function-calling loop (`function_call`, then `function_call_output` with `tool_choice: none`), each as JSON and as a stream rebuilt by the SDK's `ResponseAccumulator`; plus named events on the wire, the stateless 400 and 404 (with and without a key), a shim-only tool refused, a native-to-shim fallback (503, then Claude) and the endpoint in the access log and metrics. In packages: `TestResponsesChatRequestGolden` (one row per mapping-table row), `TestResponsesShimError`, `TestResponsesStatelessError`, `TestResponsesChatRequestInvalid`, `TestResponsesEncode` (byte-level), `TestResponsesUsage`; `TestResponsesShimJSON`, `TestResponsesShimJSONToolCallsAndUsage`, `TestResponsesShimIncomplete`, `TestResponsesShimStream` (text, interleaved parallel tool calls, refusal, JSON = stream = accumulator, `response.failed`), `TestResponsesNative`, `TestResponsesRefusals`, `TestResponsesAccounting` (same cost and tokens as the chat request; the follow-up gets `prefix_affinity`), `TestResponsesRouting` and `TestResponsesCapabilityView`; the adapter's `TestResponsesJSON`, `TestResponsesStream`, `TestResponsesCacheControl`, `TestResponsesShortCallIDs`; `TestWriterEvent`, `TestResponsesEndpoint` and the fake's `TestResponsesAnswers`. Chat and legacy completions are unchanged (their existing tests pass as is). `make check`, helm-lint, the configdoc check, `config validate` and `catalog lint` pass; the new tests pass with `-race -count=10`.
+
+- **Two paths per attempt.** Native on an OpenAI-wire deployment with `responses` (body byte for byte but `model` and `store: false`; named events relayed; usage from `input_tokens`/`output_tokens`), the chat shim elsewhere; one stateful converter per request writes the shim's stream (the converter interface gained `chunk`/`finish`/`fail`, which replace `[DONE]` and the error event).
+- **Routing reads the chat translation**, including its size for the input estimate. Shim-only features plan only native deployments, as for legacy completions.
+- **Beyond the brief:** stateless refusals are checked at decode time (so `prompt` without `input` is told why); `item_reference` is recognized without `type`, as the SDKs send it; a forwarded `response.failed` counts as a billed failure; native `call_id`s over 40 characters are shortened and `cache_control` stripped as for chat; a native `logprobs` drop also removes the include value; an OpenAI-wire deployment without `stream_usage` gets the shim request without `stream_options`.
+- **Second review's fixes (2026-11-29).** Criterion 7 now has its tests: `TestResponsesPoliciesBudgetsRetries` (a policy deny moves the request to the shim, or 400 when only the denied native deployment could serve it; a `has_tools` governance rule; an exhausted budget answers 429 before any call; near the limit the deployment that fits serves and the ledger charges it; native and shim retries, JSON and stream, starting at `sequence_number` 0) and, through the binary, `native retry` and the retry-then-fallback case. `cache_control` parity with chat on both paths (`TestResponsesShimCacheControl`, golden rows, `TestResponsesCacheControl`, conformance `cache_control markers`); the estimate covers what native sends, and image parts require `vision` (`TestResponsesEstimate`, `TestResponsesInputSize`); explain takes Responses bodies and shows the capability-view note (`TestResponsesExplain`); streamed `response.incomplete`, text after a tool call as a new item, and deltas that rebuild the final output (`TestResponsesShimStreamMore`, and in conformance every stream); a native upstream `error` event relayed scrubbed, and native JSON without usage estimated (`TestResponsesNativeMore`); `prompt_cache_retention` carried to chat.
+- **Capability view.** `responses` includes the Responses API's function tools: for `/v1/responses`, a native deployment has `tools`, `parallel_tools` and `forced_tools` whatever its catalog list says (`router.Input.Extra` through `catalog.RankWith`, noted on the candidate in the explanation), so GPT-6 serves function-calling Responses requests natively while chat completions with tools still get `no_eligible_model`; shim candidates need the capabilities as listed, and no other capability is widened. Tests: `TestExtraCapabilities` (router), `TestResponsesCapabilityView` (gateway), and through the binary the `gpt6` tool loops (JSON and stream) and `capability view` (chat 400, native failure not falling back to a shim deployment without tools).
+
 ## Post-MVP backlog
 
 - **SaaS:**
@@ -793,7 +839,6 @@ All ten criteria pass with automated tests. Key ones: through the binary, `TestP
   - A principal cache with revocation over pub/sub.
   - A control-plane UI, billing export, and a ClickHouse usage sink.
 - **Platform:**
-  - The Responses API (a stateless subset).
   - Gemini embeddings and safety settings through the native adapter (deferred from P11).
   - Normalizing reasoning parameters across providers.
   - Prompt caching beyond P12: OpenAI's explicit `prompt_cache_breakpoint` (GPT-5.6+), Gemini explicit `cachedContents`, cache-aware budget admission, and mid-conversation Anthropic markers for steps that add 20 or more blocks (beyond the lookback).

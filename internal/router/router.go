@@ -140,6 +140,19 @@ func New(cat *catalog.Catalog, tracker health.Registry, cfg config.Routing) *Rou
 	return r
 }
 
+// ExtraCapabilities are capabilities a candidate has for one request
+// beyond its catalog list, because the request's endpoint is served
+// natively there: the catalog describes Chat Completions, and a deployment
+// that speaks the Responses API natively serves its function tools even
+// when its chat endpoint does not.
+type ExtraCapabilities struct {
+	// Of returns the extra capabilities of d, or nil for none.
+	Of func(d *catalog.Deployment) schema.CapabilitySet
+	// Why names the source for the explanation's note, such as "native
+	// Responses API".
+	Why string
+}
+
 // Input is one request to route.
 type Input struct {
 	// Requested is the client's model field after alias resolution, such
@@ -179,6 +192,10 @@ type Input struct {
 	// scopes in micro-USD; -1 (any negative value) means unknown or no
 	// budget. 0 means exhausted: only free deployments fit.
 	BudgetRemainingMicro int64
+	// Extra, if set, gives the capabilities candidates have for this
+	// request beyond their catalog lists (see ExtraCapabilities). Nil for
+	// every endpoint but the Responses API.
+	Extra *ExtraCapabilities
 	// Keep, if set, excludes deployments the gateway itself cannot use: it
 	// returns the reason, or "" to keep the deployment. It runs before
 	// every other filter.
@@ -289,9 +306,12 @@ type state struct {
 	// writes.
 	cached  int64
 	written bool
-	tier    int
-	ranked  catalog.Candidate
-	rank    int
+	// extra lists, sorted, the required capabilities only Input.Extra
+	// gave the candidate.
+	extra  []schema.Capability
+	tier   int
+	ranked catalog.Candidate
+	rank   int
 }
 
 // Decide routes in. It returns the decision, whose Explanation is filled
@@ -369,6 +389,14 @@ func (r *Router) Decide(in Input) (Decision, error) {
 		if c.reason == "" {
 			survivors = append(survivors, x.d)
 		}
+		if in.Extra != nil && in.Extra.Of != nil {
+			more := in.Extra.Of(x.d)
+			for _, need := range in.Required.Sorted() {
+				if more.Has(need) && !x.d.Capabilities.Has(need) {
+					c.extra = append(c.extra, need)
+				}
+			}
+		}
 		c.estimate(x, a, estIn(x.d.Model.TokenRatio), estOut, budgetOut, &in)
 	}
 
@@ -406,7 +434,11 @@ func (r *Router) Decide(in Input) (Decision, error) {
 				}
 			}
 		}
-		ranking, err := r.cat.Rank(catalog.Resolution{Model: in.Resolution.Model, Candidates: group}, in.Required, estIn(ratio), max(estOut, in.ContextOut), in.Drop)
+		var extra func(*catalog.Deployment) schema.CapabilitySet
+		if in.Extra != nil {
+			extra = in.Extra.Of
+		}
+		ranking, err := r.cat.RankWith(catalog.Resolution{Model: in.Resolution.Model, Candidates: group}, in.Required, estIn(ratio), max(estOut, in.ContextOut), in.Drop, extra)
 		var ne *catalog.NoEligibleError
 		switch {
 		case errors.As(err, &ne):
@@ -490,7 +522,7 @@ func (r *Router) Decide(in Input) (Decision, error) {
 		}
 	}
 	if hard == 0 {
-		r.explainCandidates(exp, cands)
+		r.explainCandidates(exp, cands, in.Extra)
 		if anyHealthOnly {
 			dec.Unhealthy = true
 			return dec, nil
@@ -520,7 +552,7 @@ func (r *Router) Decide(in Input) (Decision, error) {
 					c.reason = softReason(c, passQ(c), bar, maxTTFT)
 				}
 			}
-			r.explainCandidates(exp, cands)
+			r.explainCandidates(exp, cands, in.Extra)
 			return dec, r.noEligible(in, cands)
 		}
 		latencyFailed := false
@@ -609,7 +641,7 @@ func (r *Router) Decide(in Input) (Decision, error) {
 	}
 
 	// 7. Explanation.
-	r.explainCandidates(exp, cands)
+	r.explainCandidates(exp, cands, in.Extra)
 	for _, p := range dec.Plan {
 		exp.Plan = append(exp.Plan, p.Deployment.ID)
 	}
@@ -891,7 +923,7 @@ func planHas(plan []catalog.Candidate, f func(*catalog.Candidate) bool) bool {
 }
 
 // explainCandidates fills exp.Candidates, in candidate (catalog) order.
-func (r *Router) explainCandidates(exp *Explanation, cands []state) {
+func (r *Router) explainCandidates(exp *Explanation, cands []state, extra *ExtraCapabilities) {
 	exp.Candidates = make([]CandidateInfo, len(cands))
 	for k := range cands {
 		c := &cands[k]
@@ -927,6 +959,13 @@ func (r *Router) explainCandidates(exp *Explanation, cands []state) {
 		}
 		if c.written {
 			info.Notes = append(info.Notes, NoteCacheWrite)
+		}
+		if len(c.extra) > 0 && extra != nil {
+			names := make([]string, len(c.extra))
+			for i, e := range c.extra {
+				names[i] = string(e)
+			}
+			info.Notes = append(info.Notes, NoteExtraCapabilities+extra.Why+": "+strings.Join(names, ", "))
 		}
 		exp.Candidates[k] = info
 	}

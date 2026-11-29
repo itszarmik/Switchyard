@@ -204,11 +204,28 @@ func (completionShim) response(body []byte) ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// chunk translates a chat.completion.chunk into a text_completion chunk.
-// Chunks that carry neither text, a finish reason nor usage (such as the
-// role chunk that opens a chat stream) are skipped. A chunk that is not
-// valid JSON is forwarded as is.
-func (completionShim) chunk(chunk *schema.ChatChunk) ([]byte, bool) {
+// chunk sends a chat.completion.chunk translated into a text_completion
+// chunk.
+func (s completionShim) chunk(ex Exchange, chunk *schema.ChatChunk) error {
+	data, keep := s.translateChunk(chunk)
+	if !keep {
+		return nil
+	}
+	return ex.Send(data)
+}
+
+// finish implements converter: a legacy stream ends with [DONE], as a chat
+// stream does.
+func (completionShim) finish(ex Exchange) error { return ex.Done() }
+
+// fail implements converter, with the chat stream's error event.
+func (completionShim) fail(ex Exchange, err error) error { return ex.Send(streamErrorEvent(err)) }
+
+// translateChunk translates a chat.completion.chunk into a text_completion
+// chunk. Chunks that carry neither text, a finish reason nor usage (such
+// as the role chunk that opens a chat stream) are skipped. A chunk that is
+// not valid JSON is forwarded as is.
+func (completionShim) translateChunk(chunk *schema.ChatChunk) ([]byte, bool) {
 	var c shimChatResponse
 	if err := json.Unmarshal(chunk.Raw, &c); err != nil {
 		return chunk.Raw, true

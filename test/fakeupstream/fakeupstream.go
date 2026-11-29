@@ -2,8 +2,12 @@
 // on httptest.Server, for the conformance suite, the load harness and any
 // test that needs a provider to talk to.
 //
-// It serves POST /v1/chat/completions (streaming and non-streaming),
-// GET /v1/models and, when [Options.Embed] is set, POST /v1/embeddings.
+// It serves POST /v1/chat/completions and POST /v1/responses (streaming
+// and non-streaming), GET /v1/models and, when [Options.Embed] is set,
+// POST /v1/embeddings. A Responses request is answered as the equivalent
+// chat request would be, in the Responses shapes: output items, usage as
+// input_tokens and output_tokens, and a stream of named events that ends
+// with response.completed (or response.incomplete), without [DONE].
 // The canned answer follows the request the way OpenAI's does: tools
 // produce tool calls (one per tool when parallel tool calls are allowed),
 // response_format json_object or json_schema produces JSON, n produces n
@@ -52,8 +56,10 @@ const (
 	FaultHang
 )
 
-// Behavior scripts how the fake answers chat completion requests, and
-// embeddings requests when [Options.Embed] is set; for embeddings, only
+// Behavior scripts how the fake answers chat completion and Responses
+// requests, and embeddings requests when [Options.Embed] is set (for a
+// Responses request, FinishReason "length" makes it incomplete and
+// ExtraFields applies to the JSON body only); for embeddings, only
 // Status, Body, Header, TTFT, Hold, Fault and Usage.PromptTokens apply.
 // The zero value answers immediately and successfully.
 type Behavior struct {
@@ -430,6 +436,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		out.error(http.StatusUnauthorized, s.authError(r))
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
 		s.chat(r.Context(), out, body)
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/responses":
+		s.responses(r.Context(), out, body)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/embeddings" && s.opts.Embed != nil:
 		s.embeddings(r.Context(), out, body)
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/models":

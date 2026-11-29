@@ -253,8 +253,8 @@ type Model struct {
 	// virtual models.
 	ID string `yaml:"id"`
 	// Type is chat (default) or embedding. Chat models serve
-	// /v1/chat/completions and /v1/completions; embedding models serve
-	// /v1/embeddings.
+	// /v1/chat/completions, /v1/completions and /v1/responses; embedding
+	// models serve /v1/embeddings.
 	Type string `yaml:"type"`
 	// ContextWindow is the maximum number of input plus output tokens.
 	// 0 means unknown, which disables the context-size filter for this model.
@@ -266,8 +266,13 @@ type Model struct {
 	// Capabilities lists what the model supports, from a fixed vocabulary:
 	// streaming, stream_usage, tools, parallel_tools, forced_tools, vision,
 	// json_mode, json_schema, n, logprobs, seed, sampling, temperature_2,
-	// penalties, completions, prompt_caching. json_schema means native
-	// structured-output support: no deployment emulates it. A request
+	// penalties, completions, responses, prompt_caching. json_schema means
+	// native structured-output support: no deployment emulates it.
+	// completions and responses mean the deployment serves /v1/completions
+	// or /v1/responses natively, on an openai provider; other deployments
+	// serve them through the chat shim. responses includes the Responses
+	// API's function tools: for /v1/responses, such a deployment counts as
+	// having tools, parallel_tools and forced_tools. A request
 	// needing a capability that a deployment lacks is never sent to it
 	// (DESIGN §6.2, §9.2), unless the parameters that need it are dropped
 	// (Routing).

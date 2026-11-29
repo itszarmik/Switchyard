@@ -53,7 +53,8 @@ func runRoute(args []string, stdin io.Reader, stdout, stderr io.Writer, lookupEn
 }
 
 // runRouteExplain implements `switchyard route explain`: it reads a chat
-// completions request body from FILE, or from stdin for "-" or no FILE,
+// completions request body (or a Responses API body, one with input and no
+// messages) from FILE, or from stdin for "-" or no FILE,
 // and prints the routing explanation the explain endpoint returns for it,
 // offline: every deployment counts as healthy, latency estimates come from
 // the catalog's hints, and every budget is untouched, with its whole limit

@@ -18,6 +18,9 @@ const (
 	// CapCompletions: the deployment serves the legacy /v1/completions
 	// natively.
 	CapCompletions Capability = "completions"
+	// CapResponses: the deployment serves the Responses API
+	// (/v1/responses) natively. Only an OpenAI-wire deployment can.
+	CapResponses Capability = "responses"
 	// CapPromptCaching: the deployment reports cached-token usage.
 	CapPromptCaching Capability = "prompt_caching"
 	// CapSampling: the deployment accepts temperature and top_p. Some
@@ -34,7 +37,7 @@ var vocabulary = [...]Capability{
 	CapStreaming, CapStreamUsage, CapTools, CapParallelTools, CapForcedTools,
 	CapVision, CapJSONMode, CapJSONSchema, CapN, CapLogprobs, CapSeed,
 	CapSampling, CapTemperature2, CapPenalties, CapCompletions,
-	CapPromptCaching,
+	CapResponses, CapPromptCaching,
 }
 
 // Vocabulary returns every defined capability, in documentation order. The

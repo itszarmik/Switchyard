@@ -120,6 +120,62 @@ func stripObject(raw json.RawMessage) (json.RawMessage, bool) {
 	return encodeJSON(o), true
 }
 
+// outgoingResponses is a Responses request as the adapter sends it: with
+// long call ids shortened (see withShortCallIDs) and, unless the provider
+// sets forward_cache_control, cache_control markers removed (see
+// withoutResponsesCacheControl), as the chat path decides. A request that
+// needs neither is the client's own, forwarded byte for byte.
+func (a *Adapter) outgoingResponses(r *schema.ResponsesRequest) *schema.ResponsesRequest {
+	r = withShortCallIDs(r)
+	if a.forwardCacheControl {
+		return r
+	}
+	return withoutResponsesCacheControl(r)
+}
+
+// withoutResponsesCacheControl removes every cache_control member a
+// Responses body can carry: on input items and instructions given as
+// items, on their content parts, on function_call_output output parts, and
+// on tools and their functions. Only the fields that hold one are
+// re-encoded.
+func withoutResponsesCacheControl(r *schema.ResponsesRequest) *schema.ResponsesRequest {
+	for _, f := range []string{"input", "instructions"} {
+		if raw, ok := r.Field(f); ok && mentionsCacheControl(raw) {
+			if out, changed := stripArray(raw, stripItem); changed {
+				r = r.WithField(f, out)
+			}
+		}
+	}
+	if raw, ok := r.Field("tools"); ok && mentionsCacheControl(raw) {
+		if out, changed := stripArray(raw, stripTool); changed {
+			r = r.WithField("tools", out)
+		}
+	}
+	return r
+}
+
+// stripItem removes cache_control from a Responses input item, its
+// content parts and its output parts (a function_call_output's).
+func stripItem(raw json.RawMessage) (json.RawMessage, bool) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return nil, false
+	}
+	_, changed := m[cacheControl]
+	delete(m, cacheControl)
+	for _, k := range []string{"content", "output"} {
+		if v, ok := m[k]; ok && mentionsCacheControl(v) {
+			if out, ok := stripArray(v, stripObject); ok {
+				m[k], changed = out, true
+			}
+		}
+	}
+	if !changed {
+		return nil, false
+	}
+	return encodeJSON(m), true
+}
+
 // outgoing is the client's request as the adapter sends it: with long
 // tool-call ids shortened and, unless the provider sets
 // forward_cache_control, cache_control markers removed. A request that

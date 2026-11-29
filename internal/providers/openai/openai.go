@@ -97,6 +97,7 @@ type Adapter struct {
 	id          string
 	endpoint    string // chat/completions
 	completions string // completions
+	responses   string // responses
 	embeddings  string // embeddings
 	apiKey      string
 	forward     []string
@@ -111,6 +112,7 @@ type Adapter struct {
 var (
 	_ providers.Adapter   = (*Adapter)(nil)
 	_ providers.Completer = (*Adapter)(nil)
+	_ providers.Responder = (*Adapter)(nil)
 	_ providers.Embedder  = (*Adapter)(nil)
 )
 
@@ -123,7 +125,8 @@ func New(p config.Provider, o providers.Options) (*Adapter, error) {
 	endpoint, err := url.JoinPath(p.BaseURL, "chat/completions")
 	completions, err2 := url.JoinPath(p.BaseURL, "completions")
 	embeddings, err3 := url.JoinPath(p.BaseURL, "embeddings")
-	if err = errors.Join(err, err2, err3); err != nil {
+	responses, err4 := url.JoinPath(p.BaseURL, "responses")
+	if err = errors.Join(err, err2, err3, err4); err != nil {
 		// The URL is not echoed: config validation guarantees it has no
 		// credentials, but it is still the operator's to print.
 		return nil, fmt.Errorf("openai: provider %s: invalid base_url", p.ID)
@@ -152,6 +155,7 @@ func New(p config.Provider, o providers.Options) (*Adapter, error) {
 		id:                  p.ID,
 		endpoint:            endpoint,
 		completions:         completions,
+		responses:           responses,
 		embeddings:          embeddings,
 		apiKey:              p.APIKey.Value(),
 		forward:             forward,
@@ -183,37 +187,63 @@ func (a *Adapter) CloseIdleConnections() { a.client.CloseIdleConnections() }
 // cache_control markers removed unless the provider sets
 // forward_cache_control (see withoutCacheControl).
 func (a *Adapter) Chat(ctx context.Context, req *providers.Request) (*providers.Response, error) {
-	return a.post(ctx, a.endpoint, a.outgoing(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header, maxResponseBytes)
+	return a.post(ctx, a.endpoint, a.outgoing(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header, maxResponseBytes, chatUsage)
 }
 
 // ChatStream implements providers.Adapter. first_token bounds the wait for
 // the first event, idle each gap between events, and total the whole call.
 func (a *Adapter) ChatStream(ctx context.Context, req *providers.Request) (providers.Stream, error) {
-	return a.stream(ctx, a.endpoint, a.outgoing(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header)
+	return a.stream(ctx, a.endpoint, a.outgoing(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header, false)
 }
 
 // Completion implements providers.Completer: POST {base_url}/completions,
 // forwarded losslessly as Chat is.
 func (a *Adapter) Completion(ctx context.Context, req *providers.CompletionRequest) (*providers.Response, error) {
-	return a.post(ctx, a.completions, req.Completion.Encode(req.UpstreamModel, !req.NoStreamUsage), req.Header, maxResponseBytes)
+	return a.post(ctx, a.completions, req.Completion.Encode(req.UpstreamModel, !req.NoStreamUsage), req.Header, maxResponseBytes, chatUsage)
 }
 
 // CompletionStream implements providers.Completer.
 func (a *Adapter) CompletionStream(ctx context.Context, req *providers.CompletionRequest) (providers.Stream, error) {
-	return a.stream(ctx, a.completions, req.Completion.Encode(req.UpstreamModel, !req.NoStreamUsage), req.Header)
+	return a.stream(ctx, a.completions, req.Completion.Encode(req.UpstreamModel, !req.NoStreamUsage), req.Header, false)
+}
+
+// Responses implements providers.Responder: POST {base_url}/responses,
+// forwarded losslessly with model replaced and store set to false (see
+// schema.ResponsesRequest.Encode), and cache_control markers removed
+// unless the provider sets forward_cache_control.
+func (a *Adapter) Responses(ctx context.Context, req *providers.ResponsesRequest) (*providers.Response, error) {
+	return a.post(ctx, a.responses, a.outgoingResponses(req.Responses).Encode(req.UpstreamModel), req.Header, maxResponseBytes, schema.ResponseUsageOf)
+}
+
+// ResponsesStream implements providers.Responder. The timeouts apply as
+// for ChatStream; every event counts as one.
+func (a *Adapter) ResponsesStream(ctx context.Context, req *providers.ResponsesRequest) (providers.Stream, error) {
+	return a.stream(ctx, a.responses, a.outgoingResponses(req.Responses).Encode(req.UpstreamModel), req.Header, true)
 }
 
 // Embed implements providers.Embedder: POST {base_url}/embeddings,
 // forwarded losslessly with the model replaced.
 func (a *Adapter) Embed(ctx context.Context, req *providers.EmbedRequest) (*providers.Response, error) {
-	return a.post(ctx, a.embeddings, req.Embedding.Encode(req.UpstreamModel), req.Header, maxEmbeddingResponseBytes)
+	return a.post(ctx, a.embeddings, req.Embedding.Encode(req.UpstreamModel), req.Header, maxEmbeddingResponseBytes, chatUsage)
+}
+
+// chatUsage reads the usage of a chat, legacy completion or embeddings
+// response body, or nil.
+func chatUsage(data []byte) *schema.Usage {
+	var parsed struct {
+		Usage *schema.Usage `json:"usage"`
+	}
+	if json.Unmarshal(data, &parsed) != nil {
+		return nil
+	}
+	return parsed.Usage
 }
 
 // post sends a non-streaming request to endpoint and reads a response body
-// of at most limit bytes. total bounds the whole call including the body;
-// first_token does not apply, because the response headers arrive only
-// after the whole generation.
-func (a *Adapter) post(ctx context.Context, endpoint string, body []byte, header http.Header, limit int) (*providers.Response, error) {
+// of at most limit bytes, whose usage usageOf reads. total bounds the
+// whole call including the body; first_token does not apply, because the
+// response headers arrive only after the whole generation.
+func (a *Adapter) post(ctx context.Context, endpoint string, body []byte, header http.Header, limit int, usageOf func([]byte) *schema.Usage) (*providers.Response, error) {
 	c := a.newCall(ctx, false)
 	defer c.stop()
 
@@ -238,20 +268,14 @@ func (a *Adapter) post(ctx context.Context, endpoint string, body []byte, header
 			Message: fmt.Sprintf("upstream response exceeds %d bytes", limit),
 		}
 	}
-	out := &providers.Response{Status: resp.StatusCode, Body: data, UpstreamRequestID: rid, TTFT: ttft}
-	var parsed struct {
-		Usage *schema.Usage `json:"usage"`
-	}
-	if json.Unmarshal(data, &parsed) == nil {
-		out.Usage = parsed.Usage
-	}
-	return out, nil
+	return &providers.Response{Status: resp.StatusCode, Body: data, UpstreamRequestID: rid, TTFT: ttft, Usage: usageOf(data)}, nil
 }
 
 // stream sends a streaming request to endpoint and returns once the first
 // event has arrived. first_token bounds the wait for the first event, idle
-// each gap between events, and total the whole call.
-func (a *Adapter) stream(ctx context.Context, endpoint string, body []byte, header http.Header) (providers.Stream, error) {
+// each gap between events, and total the whole call. named selects a
+// Responses API stream of named events instead of a chat-shaped one.
+func (a *Adapter) stream(ctx context.Context, endpoint string, body []byte, header http.Header, named bool) (providers.Stream, error) {
 	c := a.newCall(ctx, true)
 	resp, err := a.do(c, endpoint, body, header, true)
 	if err != nil {
@@ -265,6 +289,7 @@ func (a *Adapter) stream(ctx context.Context, endpoint string, body []byte, head
 		return nil, a.statusError(resp, rid)
 	}
 	s := newStream(a, c, resp.Body, rid)
+	s.named = named
 	first, err := s.read()
 	c.pause() // until the caller asks for the next chunk
 	s.ttft = time.Since(c.start)
@@ -409,7 +434,13 @@ func (a *Adapter) clientErrorBody(body []byte) []byte {
 	if e := bytes.TrimSpace(top["error"]); len(e) == 0 || e[0] != '{' {
 		return nil
 	}
+	return a.scrubbed(body)
+}
 
+// scrubbed returns the JSON value body re-encoded canonically, as
+// clientErrorBody describes, or nil when it is not one JSON value or a
+// string in it holds the provider key.
+func (a *Adapter) scrubbed(body []byte) []byte {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var buf bytes.Buffer

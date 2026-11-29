@@ -113,3 +113,34 @@ func encodeJSON(v any) json.RawMessage {
 	_ = enc.Encode(v)
 	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 }
+
+// withShortCallIDs returns r with every call_id longer than
+// MaxToolCallIDLen, in function_call and function_call_output input items,
+// replaced by ShortToolCallID, as withShortToolCallIDs does for chat: a
+// conversation whose calls came from the gemini adapter can reach a native
+// Responses deployment. A request without such an id is returned as is.
+func withShortCallIDs(r *schema.ResponsesRequest) *schema.ResponsesRequest {
+	raw, ok := r.Field("input")
+	if !ok || !bytes.Contains(raw, []byte("call_id")) {
+		return r
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		return r
+	}
+	changed := false
+	for i, it := range items {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(it, &m) != nil {
+			continue
+		}
+		if id, ok := longID(m["call_id"]); ok {
+			m["call_id"] = encodeJSON(ShortToolCallID(id))
+			items[i], changed = encodeJSON(m), true
+		}
+	}
+	if !changed {
+		return r
+	}
+	return r.WithField("input", encodeJSON(items))
+}

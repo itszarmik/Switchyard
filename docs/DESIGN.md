@@ -130,6 +130,7 @@ Inside a replica, each request runs through the pipeline in §7, built from the 
 | `GET /v1/models` | P1 | The catalog models and virtual models (`auto:*` and aliases) this key may use. |
 | `POST /v1/completions` | P2 | Legacy. Served natively where the deployment supports it, otherwise through a chat shim, which is flagged in the `X-Switchyard-Shim` header. |
 | `POST /v1/embeddings` | P2 | Picks the cheapest *provider* for the requested model and never switches models, because vectors from different models aren't interchangeable. |
+| `POST /v1/responses` | P13 | OpenAI's Responses API, stateless (§5.1). Served natively on deployments with the `responses` capability, otherwise through the chat shim (`X-Switchyard-Shim: chat`). `GET`/`DELETE /v1/responses/{id}`, `input_items`, `cancel` and `input_tokens` answer 404 `unsupported_endpoint`. |
 | `GET /switchyard/v1/usage` | P4 | Cost and savings report for the caller's own tenant. |
 | `POST /switchyard/v1/route/explain` | P5 | Dry run. Returns the routing decision and its reasons without calling any upstream. |
 | `GET /healthz`, `GET /readyz` | P0 | Liveness, and readiness with dependency checks and the config version. |
@@ -173,6 +174,89 @@ Gateway-specific endpoints sit under `/switchyard/v1/…` so they can't collide 
 | Unknown model | 404 | `model_not_found` |
 | Non-retryable upstream 4xx, such as a context too long for every candidate | the upstream's status | the upstream's code where it maps, e.g. `context_length_exceeded` |
 | Every attempt failed | 502, 503 if every circuit is open, 504 at the deadline | `upstream_error`, `no_healthy_upstream`, `timeout` |
+
+### 5.1 Responses API (P13)
+
+`POST /v1/responses` serves OpenAI's Responses API, which its Agents SDK uses, without storing anything (D20). A Responses request is decoded (`model`, `input` a string or an array, `stream` a boolean), checked for the features that need stored state, then translated into a chat request. That chat request is what routing reads, for every attempt: capabilities (with the capability view below), the policy, the assessor, the input estimate (the larger of the translation's and the body's as native sends it, without replayed reasoning items' `encrypted_content`; `input_file` data counts at its byte size, pessimistic on purpose so admission and cost caps never undershoot; every image part, `file_id` images included, counts as an image and requires `vision`), budgets, the soft-profile downgrade and prompt-cache affinity (§11.4) work as for chat completions. There is no response cache for this endpoint yet. Each attempt then takes its deployment's path, so a fallback may mix them:
+
+- **Native**: an OpenAI-wire deployment with the `responses` capability gets the client's body byte for byte, except `model` (the `upstream_model`) and `store`, forced to `false` (appended when absent), and `cache_control` markers, removed unless the provider sets `forward_cache_control` (on items, `instructions` items, content parts, `function_call_output` parts and tools), and `call_id`s longer than 40 characters, shortened deterministically, both as for chat. Dropping a parameter works as for chat on the names Responses shares (`temperature`, `top_p`, `top_logprobs`, `parallel_tool_calls`); dropping `logprobs` also removes the `message.output_text.logprobs` include value. The JSON comes back as is, and the stream's named events are relayed one by one with their names; it ends at `response.completed`, `.incomplete` or `.failed`, and a body (or a `[DONE]`) that ends before one is an upstream failure. A forwarded `response.failed` ends the stream for the client, and the attempt counts as a billed server error for health and logs. Usage is read from `input_tokens` (with `input_tokens_details.cached_tokens` and `cache_write_tokens`) and `output_tokens` (with `output_tokens_details.reasoning_tokens`), as prompt and completion tokens. Native attempts are not offered for shadow comparison, as for native legacy completions.
+- **Chat shim** (`X-Switchyard-Shim: chat`): every other deployment gets the chat translation, and the chat answer, or each stream chunk, is translated back by a per-request converter. The translated request asks for `stream_options.include_usage` (the Anthropic and Gemini adapters report a stream's usage only then), except on an OpenAI-wire deployment without `stream_usage`, which gets it without `stream_options`.
+
+**Capability view.** Catalog capabilities describe Chat Completions, but the `responses` capability means the deployment serves the Responses API natively *with its function tools*. So for a `/v1/responses` request, a native deployment (OpenAI-wire with `responses`) has `tools`, `parallel_tools` and `forced_tools` whatever its list says: the router's capability filter takes them from a per-candidate hook (`router.Input.Extra`, through `catalog.RankWith`), so they are neither missing nor dropped there, and the candidate's explanation notes "capabilities from the native Responses API: …" (visible through the explain endpoint, which takes Responses bodies). This is what lets GPT-6, which calls tools only through the Responses API (its chat list has no `tools`), take function-calling Responses requests. Only these three are widened: they are what a function-tools request derives from its chat translation, and the Responses API itself provides them; `json_schema`, `vision` and the rest are the model's own and hold on either API. Shim candidates still need the capabilities as listed, and chat completions, legacy completions and embeddings never set the hook.
+
+A Responses request and its chat equivalent cost the same: accounting reads the chat usage on the shim, and the normalized Responses usage natively. The usage event, the access-log line and the metrics carry the endpoint `/v1/responses`.
+
+**Refused everywhere** (400 `unsupported_parameter`, `param` named, before routing): `previous_response_id` and `conversation` (stored state), `item_reference` input items (stored items; also in the SDKs' form without `type`, an object with only an `id`), `background: true` (stores the response until it is retrieved), and `prompt` (reusable prompts; OpenAI shuts them down on 2026-11-30). The message says to send the whole conversation as `input`, replaying output items, which is the Responses docs' own recipe for `store: false`.
+
+**Refused on the shim** (the completions-shim rule: only native deployments are planned, and 400 `unsupported_parameter` naming the parameter when none is eligible): tools other than `function` (web search, file search, computer use, code interpreter, MCP, image generation, local shell, shell, apply patch, tool search, programmatic tool calling, `custom`, `namespace`, and any other type), `tool_choice` other than a mode or a function (`allowed_tools`, built-in tool choices), `input_file` parts, images given by `file_id`, function-call outputs with images or files, built-in tool call items and other unknown item types in the input, unknown content part types, a `text.format` other than `text`, `json_object` or `json_schema`, `truncation: auto`, and `include` values other than `reasoning.encrypted_content` and `message.output_text.logprobs`. None has a Chat Completions equivalent. Malformed input (an item without a type or a role, a `function_call` without `call_id` or `name`, and so on) is a 400 on every path, with `param` `input`, `tools` or the field concerned; error messages never echo client text (type names only when they look like identifiers).
+
+**Request mapping** (Responses → chat):
+
+| Responses | Chat request | Notes |
+|---|---|---|
+| `instructions` (string) | a leading `system` message | An `instructions` item array is translated like `input`. |
+| `input` (string) | one `user` message | |
+| `message` item, or an item with `role` and no `type` | a message with that role (`user`, `assistant`, `system`, `developer`) | `id`, `status` and `phase` are dropped. |
+| content `input_text`, `output_text` | `{type: text, text}` | `cache_control` on a part is kept (P12, for Claude); annotations and logprobs are dropped. |
+| content `input_image` (`image_url`, `detail`) | `{type: image_url, image_url: {url, detail}}` | `file_id` images are refused on the shim. |
+| content `refusal` (assistant) | an assistant `{type: refusal, refusal}` part | |
+| `function_call` items | `tool_calls` of an assistant message, `id` = `call_id` | Consecutive calls join one assistant message, and so does a call right after an assistant message. |
+| `function_call_output` | a `tool` message, `tool_call_id` = `call_id` | An `output` of parts is flattened to its text. |
+| `reasoning` items | dropped | OpenAI's encrypted reasoning means nothing to other providers. |
+| `tools[]` `{type: function, name, description, parameters, strict}` | `{type: function, function: {name, description, parameters, strict}}` | An omitted `strict` stays omitted: Responses' "try strict first" default is not reproduced. `defer_loading` and the like are dropped. |
+| `tool_choice` `auto`/`none`/`required` | as is | |
+| `tool_choice` `{type: function, name}` | `{type: function, function: {name}}` | |
+| `parallel_tool_calls` | as is | |
+| `text.format` `text` | omitted | |
+| `text.format` `json_object` | `response_format {type: json_object}` | |
+| `text.format` `json_schema` `{name, schema, strict, description}` | `response_format {type: json_schema, json_schema: {name, schema, strict, description}}` | |
+| `text.verbosity` | `verbosity` | |
+| `reasoning.effort` | `reasoning_effort` | `reasoning.summary` is dropped; adapters map or validate the effort as for chat. |
+| `max_output_tokens` | `max_completion_tokens` | |
+| `temperature`, `top_p` | as is | Dropped for a deployment without `sampling`, as for chat. |
+| `top_logprobs` | `logprobs: true` and `top_logprobs` | |
+| `include: [message.output_text.logprobs]` | `logprobs: true` | `reasoning.encrypted_content` is accepted and has no effect. |
+| `metadata`, `user`, `safety_identifier`, `prompt_cache_key`, `service_tier` | as is | |
+| `stream` | `stream`, with `stream_options.include_usage: true` | |
+| `prompt_cache_retention` | as is | Chat Completions takes it too. |
+| item-level `cache_control` on a `message` or `function_call_output` item | the chat message's `cache_control` | P12: the Anthropic adapter honors message-level markers. |
+| `cache_control` on `function_call_output` parts | the tool message keeps its text parts, with their markers | Without markers the parts are flattened to one string. |
+| `store`, `truncation: disabled`, `prompt_cache_options`, `context_management`, `max_tool_calls`, `stream_options`, unknown fields | dropped | The shim sends only what it maps. `prompt_cache_options` is Responses-only (the research documents it for Responses only), so it is dropped. |
+
+**Response mapping** (chat → Responses object):
+
+| Responses field | From |
+|---|---|
+| `id`, `object`, `created_at` | a new `resp_` id, `response`, the chat `created` (now when absent) |
+| `status`, `incomplete_details` | `completed`; finish reason `length` → `incomplete` with reason `max_output_tokens`, `content_filter` → `incomplete` with reason `content_filter` |
+| `completed_at` | now, when completed; null otherwise |
+| `model` | the chat answer's `model`, which is what the chat endpoint reports |
+| `output` | a `message` item (`msg_` id, role `assistant`) with an `output_text` part (`annotations: []`, `logprobs` from the chat logprobs) and/or a `refusal` part, when the answer has text or a refusal; then one `function_call` item per tool call (`fc_` id, `call_id` the chat tool call id, which keeps the Gemini adapter's `gm1_` ids, `name`, `arguments`). Items are `completed`, or `incomplete` when the response is. |
+| `usage` | `input_tokens` = prompt tokens, `input_tokens_details.cached_tokens` and `cache_write_tokens` (always present, as the SDKs require), `output_tokens` = completion tokens, `output_tokens_details.reasoning_tokens`, `total_tokens` |
+| `error` | null; `{code: server_error, message}` on `response.failed` |
+| echoes | `instructions`, `max_output_tokens`, `parallel_tool_calls` (default true), `reasoning`, `temperature` and `top_p` (default 1), `text` (default `{format: {type: text}}`), `tool_choice` (default `auto`), `tools` as sent, `top_logprobs`, `user`, `safety_identifier`, `prompt_cache_key`, `service_tier`, `metadata` (default `{}`); `store: false`, `previous_response_id: null`, `truncation: disabled`, `background: false` |
+
+The shim returns no reasoning items.
+
+**Stream events** (chat stream → Responses stream). Every event is a named SSE event, `event: <type>` then `data: <json>`, whose payload carries `type` and `sequence_number`, from 0 and strictly increasing; there is no `[DONE]`.
+
+| When | Events |
+|---|---|
+| First chunk (or the end, for an empty stream) | `response.created`, `response.in_progress` (the response with status `in_progress`, empty output, null usage) |
+| First text | `response.output_item.added` (the message, empty content), `response.content_part.added` (`output_text`, empty text) |
+| Each text delta | `response.output_text.delta` (`item_id`, `output_index`, `content_index`, `delta`, `logprobs`) |
+| First refusal, each refusal delta | `response.output_item.added` if needed, `response.content_part.added` (`refusal`), then `response.refusal.delta` |
+| A tool call's first delta | `response.output_item.added` (`function_call` with `call_id`, `name`, empty `arguments`, status `in_progress`) |
+| Each arguments delta | `response.function_call_arguments.delta` (`item_id`, `output_index`, `delta`) |
+| The end, each item in output order | a message: `response.output_text.done` (full text) or `response.refusal.done`, `response.content_part.done`, `response.output_item.done`; a call: `response.function_call_arguments.done` (full arguments), `response.output_item.done` |
+| Last | `response.completed` or `response.incomplete`, with the whole response and its usage |
+| Failure after the commit | `response.failed` (status `failed`, `error {code: server_error, message}`, the items so far) |
+
+Output indexes follow first appearance, so parallel tool calls streamed interleaved by index get their own items in the order they began. The stream's final response equals the JSON answer for the same chat answer, and the official SDK's accumulator rebuilds it; tests check both. One exception: text that resumes after a tool call starts a new message item after that call, so a stream keeps the model's order (`[message, function_call, message]`), while the JSON answer, whose chat message has a single content, gives `[message, function_call]`. A native stream that fails after the commit ends with an `error` event, the API's own form: the upstream's own (its code and message, scrubbed as upstream error bodies are: canonical re-encoding, nothing holding the provider key) when it sent one, else the gateway's (`code` `upstream_error`). A native JSON answer without `usage` is estimated as a chat answer without usage is, from its output text and arguments.
+
+**Shim errors name chat fields.** An adapter's 400 for a translated request (for example an image URL the Messages API cannot take) names the chat translation, `messages[i]…` with `param` `messages`: message `i` is the `i`-th translated message, after the leading `system` message when `instructions` is set, and function calls joined into one assistant message count once. The gateway's own refusals name the Responses field (`input`, `tools`, …).
+
+**Explain.** `POST /switchyard/v1/route/explain` takes a Responses body (one with `input` and no `messages`) and explains it as `/v1/responses` routes it, through the same `responsesRoute`: the capability view's note ("capabilities from the native Responses API: …") appears in the native candidate's `notes`.
 
 ## 6. Core components
 
@@ -1237,6 +1321,7 @@ CI runs unit and component tests on every push, and integration and conformance 
 | D17 | Dated prices are resolved when the catalog is built, and the gateway rebuilds its snapshot at each change, on a timer for the next one (P10, 2026-11-23) | Every consumer looking prices up by time; editing the catalog on the day; a fixed once-a-minute check (up to a minute late) | One price set per snapshot keeps ranking, caps, accounting and budgets consistent with each other, and an announced change applies on time without anyone editing the catalog. Price-dependent choices (the judge's and embedder's deployment) pick among permitted deployments only, so no price change can fail a switch or a startup. |
 | D18 | A native Gemini adapter (generateContent v1beta) as the default for `google`, carrying thought signatures in the tool-call id (`gm1_` + base64url of a model hash, Gemini's id, the signature and a check), with Google's skip value for ids without a signature for the model; the `openai` and `anthropic` adapters shorten tool-call ids over 40 and 64 characters to a hash (P11, 2026-11-25) | Keeping the OpenAI-compatible endpoint; emitting and accepting `extra_content.google.thought_signature` as that endpoint does; caching signatures in the gateway by id (Redis, with a TTL); the Interactions API | The compatibility endpoint is beta and lacks cached and thinking token reporting, forced tools, JSON mode and long output, and standard OpenAI clients drop its signature field, which breaks multi-turn tools on Gemini 3 and 4. The id is the one field every client echoes, so the design needs no state, no TTL and no client changes. The cost is long ids (about 4/3 of the signature), which other providers' limits make the gateway shorten when a conversation moves on. The Interactions API keeps state on Google's side. |
 | D19 | Prompt-cache affinity is a cost, not a rule: the router's estimate prices the cached plus written tokens a deployment's provider last reported for the request's prefix at `cached_input` when the request can read them, and the uncached rest at `cache_write` where breakpoints go; an entry is recorded only where the provider can serve it (Anthropic: at the breakpoints sent); the budget filter and admission stay pessimistic; affinity is keyed by a tenant-scoped chain of SHA-256 hashes over the rendered prefix in memory or the state Redis; client `cache_control` is forwarded to Anthropic and removed for OpenAI; automatic block-level breakpoints are opt-in per policy (on in the shipped configs); 1-hour writes have their own price and token class (P12, 2026-11-29) | Sticky sessions (always the same deployment); assuming a discount from a per-model minimum table; top-level automatic `cache_control`; hashing the raw request bytes; storing content or the conversation id | A sticky rule would keep a conversation on a deployment even when moving is cheaper, and ignore tiers and caps; as a cost, the warm deployment wins exactly when staying is cheaper and everything else about routing is unchanged. Observed tokens need no minimum table and give no discount to providers or prompts that don't cache. Block-level markers work on every Anthropic host, Bedrock's `bedrock-runtime` included. Canonical hashes survive client re-serialization and moved markers; tenant scoping and storing only hashes keep one tenant's prompts from leaking into another's routing. |
+| D20 | The Responses API is stateless, with two paths chosen per attempt: native passthrough (model replaced, `store: false`) on deployments with the `responses` capability, and a chat shim elsewhere; routing always reads the request's chat translation, with a per-endpoint capability view in which `responses` supplies the tool capabilities; stored-state features are refused everywhere, and features with no chat equivalent plan only native deployments (P13, 2026-11-29) | Storing responses so `previous_response_id` works; translating every request to chat, OpenAI's included; a separate capability vocabulary for Responses | Storage would make the gateway a database of prompts and answers, and a fallback could never continue another provider's stored state; clients replaying output items is the docs' own recipe for `store: false`. Passthrough keeps what chat cannot carry (encrypted reasoning, built-in tools) where the upstream speaks the API. One routing view keeps policies, budgets and affinity identical across endpoints; capabilities too, except that `responses` includes the API's function tools (`tools`, `parallel_tools`, `forced_tools` hold on native deployments for this endpoint), since GPT-6 calls tools only through it and the catalog lists describe Chat Completions. Widening more (`json_schema`, `vision`) would hide gaps that hold on both APIs. |
 
 ## 22. Risks & mitigations
 
