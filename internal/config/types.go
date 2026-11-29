@@ -226,7 +226,9 @@ type ProviderTimeouts struct {
 	// client. Default 60s.
 	Idle Duration `yaml:"idle"`
 	// Total bounds the whole upstream call, including the full streamed
-	// response. Default 10m.
+	// response. Default 10m. routing.request_timeout bounds the whole
+	// request too, so a total longer than it never applies: validation
+	// warns, as it does for a first_token or idle longer than total.
 	Total Duration `yaml:"total"`
 }
 

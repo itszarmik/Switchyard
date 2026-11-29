@@ -134,7 +134,7 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `providers[].timeouts.connect` | duration | `5s` | `connect` bounds TCP and TLS connection setup. Default 5s. |
 | `providers[].timeouts.first_token` | duration | `30s` | `first_token` bounds a stream's wait for its first event. It applies to streams only: a non-streaming response arrives only after the whole generation, so `total` and the request's deadline bound it instead. Default 30s. |
 | `providers[].timeouts.idle` | duration | `60s` | `idle` bounds the gap between streamed chunks, measured only while the gateway waits for the upstream, not while it writes to its client. Default 60s. |
-| `providers[].timeouts.total` | duration | `10m` | `total` bounds the whole upstream call, including the full streamed response. Default 10m. |
+| `providers[].timeouts.total` | duration | `10m` | `total` bounds the whole upstream call, including the full streamed response. Default 10m. routing.request_timeout bounds the whole request too, so a total longer than it never applies: validation warns, as it does for a first_token or idle longer than total. |
 
 ## models
 

@@ -122,6 +122,7 @@ func (st *loadState) validate(c *Config) {
 	st.validateTenants(c.Tenants)
 	st.validateBudgets(&c.Budgets)
 	st.validateRouting(&c.Routing)
+	st.checkProviderTimeouts(c.Providers, c.Routing.RequestTimeout)
 	refs := st.validatePolicies(c.Policies, profiles, models, c.Aliases)
 	st.validatePolicyRefs(c.Tenants, refs)
 	st.validateEvaluation(c, models)
@@ -130,6 +131,27 @@ func (st *loadState) validate(c *Config) {
 	st.validateRateLimits(c)
 	st.validateTracing(&c.Telemetry.Tracing)
 	st.checkLiteralSecrets(c)
+}
+
+// checkProviderTimeouts warns about provider timeouts that can never take
+// effect: a total longer than the request deadline (which cuts every call
+// off first, so a long generation fails with a deadline error well before
+// the provider's own limit), and a first_token or idle longer than the
+// provider's total.
+func (st *loadState) checkProviderTimeouts(ps []Provider, requestTimeout Duration) {
+	for i := range ps {
+		t := &ps[i].Timeouts
+		base := indexPath("providers", i) + ".timeouts"
+		if requestTimeout > 0 && t.Total > requestTimeout {
+			st.warnAt(base+".total", fmt.Sprintf("%s is longer than routing.request_timeout (%s), which ends every request first; raise routing.request_timeout too, or lower this", t.Total, requestTimeout))
+		}
+		if t.Total > 0 && t.FirstToken > t.Total {
+			st.warnAt(base+".first_token", fmt.Sprintf("%s is longer than timeouts.total (%s), so it never applies", t.FirstToken, t.Total))
+		}
+		if t.Total > 0 && t.Idle > t.Total {
+			st.warnAt(base+".idle", fmt.Sprintf("%s is longer than timeouts.total (%s), so it never applies", t.Idle, t.Total))
+		}
+	}
 }
 
 // Upper bounds of the routing settings.

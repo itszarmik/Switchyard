@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -79,6 +80,11 @@ func BenchmarkDecide(b *testing.B) {
 // p99 of 1000 decisions over the 200-deployment catalog stays under a
 // bound that is generous for the 1 ms target, and more generous under the
 // race detector, which slows code down several times.
+//
+// Wall-clock percentiles also measure whatever else the machine is doing
+// (a parallel `go test ./...`, a busy CI runner), so the test takes up to
+// five rounds and passes on the first round within the bound. A real
+// regression slows every round; a burst of load slows only some.
 func TestDecideLatencyP99(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing test")
@@ -94,20 +100,26 @@ func TestDecideLatencyP99(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const runs = 1000
+	const runs, rounds = 1000, 5
 	times := make([]time.Duration, runs)
-	for i := range times {
-		start := time.Now()
-		_, err := r.Decide(in)
-		times[i] = time.Since(start)
-		if err != nil {
-			t.Fatal(err)
+	var p99s []time.Duration
+	for round := range rounds {
+		for i := range times {
+			start := time.Now()
+			_, err := r.Decide(in)
+			times[i] = time.Since(start)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
+		slices.Sort(times)
+		p50, p99 := times[runs/2], times[runs*99/100]
+		t.Logf("round %d: Decide over 200 deployments: p50 %v, p99 %v (bound %v)", round+1, p50, p99, bound)
+		if p99 <= bound {
+			return
+		}
+		p99s = append(p99s, p99)
+		runtime.GC() // start the next round without this one's garbage
 	}
-	slices.Sort(times)
-	p50, p99 := times[runs/2], times[runs*99/100]
-	t.Logf("Decide over 200 deployments: p50 %v, p99 %v (bound %v)", p50, p99, bound)
-	if p99 > bound {
-		t.Errorf("p99 = %v, want ≤ %v", p99, bound)
-	}
+	t.Errorf("p99 over %d rounds = %v, want ≤ %v in at least one", rounds, p99s, bound)
 }
