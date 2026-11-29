@@ -261,6 +261,11 @@ func TestWriterRetriesWithBackoff(t *testing.T) {
 	if got := testutil.ToFloat64(w.m.writeErrors); got != 5 {
 		t.Errorf("write errors = %v, want 5", got)
 	}
+	// The writer counts the batch after the store's WriteBatch returns, and
+	// store.next returns as soon as the store has it.
+	for deadline := time.Now().Add(5 * time.Second); testutil.ToFloat64(w.m.written) != 2 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	if got := testutil.ToFloat64(w.m.written); got != 2 {
 		t.Errorf("written = %v, want 2", got)
 	}
