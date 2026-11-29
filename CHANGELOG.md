@@ -4,7 +4,11 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
-## Unreleased
+## v0.5.0 (2026-11-29)
+
+Makes routing prompt-cache-aware, so long system prompts, tool definitions
+and multi-turn conversations stop paying full price for input a provider
+already holds, and forwards or places Claude's cache breakpoints.
 
 ### Prompt caching (P12)
 
