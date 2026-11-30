@@ -22,7 +22,13 @@ func (g *snapshot) ListModels(ctx context.Context) []Model {
 	var virtual []string
 	tenant, keyID := config.Tenant{}, ""
 	if p, ok := auth.FromContext(ctx); ok {
-		tenant, keyID = g.tenants[p.TenantID], p.KeyID
+		keyID = p.KeyID
+		if p.Tenant == nil {
+			p, _ = g.directory().Caller(p.TenantID, p.KeyID)
+		}
+		if p.Tenant != nil {
+			tenant = *p.Tenant
+		}
 	}
 	if profiles, err := g.policy.SelectableProfiles(tenant, keyID); err == nil && len(profiles) > 0 {
 		virtual = append(virtual, "auto")

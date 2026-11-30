@@ -5,7 +5,7 @@ package config
 // HTTP server settings, TLS, storage, logging, telemetry, evaluation (the
 // judge and the shadow runner), the response cache limits, the
 // semantic cache's embedder, the prompt-cache affinity store, and the
-// health tracker's settings. A path
+// health tracker's settings, and whether the control plane is on. A path
 // names a key and everything under it. server.admin_token and the rate
 // limits, per key, per tenant and rate_limits.*, are reloaded.
 func RestartOnly() []string {
@@ -16,5 +16,6 @@ func RestartOnly() []string {
 		"logging", "storage", "telemetry", "evaluation", "cache", "semantic_cache", "prompt_cache",
 		"routing.breaker", "routing.rate_limit_cooldown",
 		"routing.fallback.retry_budget_ratio", "routing.fallback.retry_budget_min",
+		"control_plane.enabled",
 	}
 }

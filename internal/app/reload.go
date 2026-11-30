@@ -17,7 +17,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"switchyard/internal/apierror"
-	"switchyard/internal/auth"
 	"switchyard/internal/cache/semantic"
 	"switchyard/internal/catalog"
 	"switchyard/internal/config"
@@ -32,20 +31,25 @@ import (
 // Hot reload (DESIGN §14.8, §16.6). A reload, on SIGHUP or POST
 // /admin/v1/reload, loads and validates the configuration again from the
 // files and overrides the process started with, builds the gateway's new
-// snapshot and the new API key store, and swaps both in. On any error the
-// configuration in force keeps serving. In-flight requests finish on the
-// snapshot they started with. Settings that only take effect at startup
-// are not applied, but reported as restart_required.
+// snapshot, swaps it in, then rebuilds the directory of tenants and keys
+// from the new configuration and the control plane's database part it
+// already holds (see directory). On any error the configuration in force
+// keeps serving. In-flight requests finish on the snapshot they started
+// with. Settings that only take effect at startup are not applied, but
+// reported as restart_required.
 //
-// A request authenticates against the key store, then loads the gateway's
-// snapshot, and a reload swaps the gateway first and the key store
-// second. So a request admitted by the new key store always meets the new
-// snapshot, and a request admitted by the old one may meet either. The
-// gateway checks that the snapshot it loads knows the request's tenant and
-// key, and answers 401 invalid_api_key, before routing or charging, when
-// it does not: a key or tenant a reload removed is never served under a
-// snapshot without it (its budgets and policy), not even by a request
-// that authenticated just before the reload.
+// A request authenticates against the directory, then loads the
+// gateway's snapshot, and a reload swaps the gateway first and the
+// directory second. So a request admitted by the new directory always
+// meets the new snapshot, and a request admitted by the old one may meet
+// either. The request keeps the directory entry it authenticated with (its
+// tenant's settings and budgets), so a key or tenant the reload changed or
+// removed finishes the requests already admitted, as a revocation by the
+// control plane does; new requests are refused at once. The gateway checks
+// that the snapshot it loads defines the request's policy, and answers 401
+// invalid_api_key, before routing or charging, when it does not: a key is
+// never served under a snapshot without its policy, not even by a request
+// that authenticated just before the reload removed it.
 
 // Loader loads and validates the configuration again, with the same code
 // and from the same sources as at startup, for a reload.
@@ -94,8 +98,8 @@ type reloader struct {
 	// stage stages a gateway snapshot with the prices in force at a time
 	// (gateway.Gateway.StageAt); tests replace it.
 	stage func(cfg *config.Config, configVersion string, at time.Time) (*gateway.Staged, error)
-	// keys is the API key store the auth middleware reads.
-	keys *auth.Keyring
+	// dir is the directory of tenants and keys the auth middleware reads.
+	dir *directory
 	// hasShadow and hasSemantic are whether the shadow runner and the
 	// semantic cache were built at startup.
 	hasShadow, hasSemantic bool
@@ -187,14 +191,12 @@ func (a *App) doReload() (ReloadResult, error) {
 	if err := a.checkStaged(staged, cfg); err != nil {
 		return ReloadResult{}, err
 	}
-	keys := auth.NewStore(cfg.Tenants)
-
-	// Swap: the gateway first, so a key that the new store admits finds
-	// its tenant's new policy. A request the old store admitted with a
-	// key the new snapshot lacks is refused by the gateway (see the
-	// package documentation).
+	// Swap: the gateway first, so a key that the new directory admits
+	// finds its policy in the new snapshot. A request the old directory
+	// admitted with a key whose policy the new snapshot lacks is refused
+	// by the gateway (see the package documentation).
 	staged.Commit()
-	r.keys.Swap(keys)
+	r.dir.setConfig(cfg)
 	a.limits.Store(ratelimit.NewLimits(cfg))
 	a.budgetFailClosed.Store(cfg.Budgets.FailMode == config.BudgetFailClosed)
 	a.srv.SetConfigVersion(snap.Version())

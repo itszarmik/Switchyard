@@ -883,3 +883,65 @@ func TestPostgresCacheWrite1h(t *testing.T) {
 		t.Errorf("report tokens = %+v, want cache_write 207 and cache_write_1h 1000", got)
 	}
 }
+
+// TestPostgresMigration0005: the control plane's migration applies on a
+// database that has 0001–0004, records itself in the one schema_migrations
+// history, creates its tables, indexes and sequence, and is safe to run
+// again.
+func TestPostgresMigration0005(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	ctx := context.Background()
+	ms, err := loadMigrations(migrationFiles, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) < 5 || ms[4].version != 5 {
+		t.Fatalf("migrations = %v, want 0001 to 0005", ms)
+	}
+	if _, err := migrate(ctx, db.admin, ms[:4]); err != nil {
+		t.Fatal(err)
+	}
+	if db.tableExists(t, "cp_tenants") {
+		t.Fatal("cp_tenants exists before 0005")
+	}
+	applied, err := Migrate(ctx, db.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(applied) != len(ms)-4 || applied[0] != 5 {
+		t.Errorf("applied %v, want 0005 and later", applied)
+	}
+	for _, table := range []string{"cp_tenants", "cp_keys"} {
+		if !db.tableExists(t, table) {
+			t.Errorf("%s missing", table)
+		}
+	}
+	for _, idx := range []string{"cp_tenants_version", "cp_keys_version", "cp_keys_hash_key", "cp_keys_tenant"} {
+		if n := db.count(t, "SELECT count(*) FROM pg_indexes WHERE schemaname = $1 AND indexname = $2", db.schema, idx); n != 1 {
+			t.Errorf("index %s missing", idx)
+		}
+	}
+	if n := db.count(t, "SELECT count(*) FROM pg_sequences WHERE schemaname = $1 AND sequencename = 'cp_version'", db.schema); n != 1 {
+		t.Error("sequence cp_version missing")
+	}
+	if n := db.count(t, "SELECT count(*) FROM schema_migrations"); n != int64(len(ms)) {
+		t.Errorf("schema_migrations has %d rows, want %d", n, len(ms))
+	}
+	if _, err := db.admin.Exec(ctx, ms[4].sql); err != nil {
+		t.Errorf("0005 again: %v", err)
+	}
+	// cp_meta holds exactly one installation id, and cannot hold two.
+	if n := db.count(t, "SELECT count(*) FROM cp_meta WHERE singleton AND length(installation_id) = 36"); n != 1 {
+		t.Errorf("cp_meta has %d installation rows, want 1", n)
+	}
+	if _, err := db.admin.Exec(ctx, "INSERT INTO cp_meta (installation_id) VALUES ('another')"); err == nil {
+		t.Error("cp_meta accepted a second row")
+	}
+	if _, err := db.admin.Exec(ctx, "INSERT INTO cp_meta (singleton, installation_id) VALUES (false, 'another')"); err == nil {
+		t.Error("cp_meta accepted a row with singleton false")
+	}
+	if applied, err := Migrate(ctx, db.admin); err != nil || len(applied) != 0 {
+		t.Errorf("a second Migrate applied %v, %v", applied, err)
+	}
+}

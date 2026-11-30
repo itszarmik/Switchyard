@@ -150,6 +150,10 @@ type Server struct {
 	adminToken    atomic.Pointer[[sha256.Size]byte]
 	// adminGuard, when set, limits failed admin authentications.
 	adminGuard AuthGuard
+	// adminHosts are the Host names a loopback admin listener accepts on
+	// /admin/v1/*, or nil for a listener on other interfaces (see
+	// guardAdmin).
+	adminHosts map[string]bool
 	// tls, when set, is the public listener's TLS configuration.
 	tls *tls.Config
 
@@ -182,6 +186,7 @@ func New(opts Options) (*Server, error) {
 		metrics:      metrics,
 		publicMux:    http.NewServeMux(),
 		adminMux:     http.NewServeMux(),
+		adminHosts:   loopbackAdminHosts(opts.AdminListen),
 		listen:       net.Listen,
 		sleep:        sleepContext,
 		checkTimeout: defaultCheckTimeout,
@@ -264,11 +269,12 @@ func (s *Server) Handle(pattern string, h http.Handler) {
 
 // HandleAdmin registers h on the admin mux, with the same rules as Handle.
 // A route under /admin/v1/ requires the admin token, when one is set (see
-// requireAdminToken), with the guard set by SetAdminGuard, if any.
+// requireAdminToken), with the guard set by SetAdminGuard, if any, after
+// the checks against browser requests (see guardAdmin).
 func (s *Server) HandleAdmin(pattern string, h http.Handler) {
 	s.mustNotBeStarted("HandleAdmin")
 	if isAdminAPI(pattern) {
-		h = s.requireAdminToken(h)
+		h = s.guardAdmin(s.requireAdminToken(requireJSON(h)))
 	}
 	s.adminMux.Handle(pattern, h)
 }

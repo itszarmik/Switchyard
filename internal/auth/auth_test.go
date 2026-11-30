@@ -6,12 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
+	"switchyard/internal/budget"
 	"switchyard/internal/config"
 )
 
@@ -125,8 +128,15 @@ func TestStoreAuthenticate(t *testing.T) {
 			if ok != tt.ok {
 				t.Fatalf("Authenticate ok = %v, want %v", ok, tt.ok)
 			}
-			if diff := cmp.Diff(tt.want, got); diff != "" {
+			if diff := cmp.Diff(tt.want, got, ignoreView); diff != "" {
 				t.Errorf("Principal (-want +got):\n%s", diff)
+			}
+			if !ok {
+				return
+			}
+			if got.Source != SourceConfig || got.Tenant == nil || got.Tenant.ID != got.TenantID ||
+				len(got.Tenant.Keys) != 1 || got.Tenant.Keys[0].ID != got.KeyID || !slices.Equal(got.Tenant.Keys[0].Tags, got.Tags) {
+				t.Errorf("Source %q, Tenant %+v: want config, and the tenant with this key alone", got.Source, got.Tenant)
 			}
 		})
 	}
@@ -214,7 +224,7 @@ func TestGeneratedKeyThroughConfig(t *testing.T) {
 	s := NewStore(snap.Config().Tenants)
 	p, ok := s.Authenticate(key)
 	want := Principal{TenantID: "acme", KeyID: "acme-backend", Tags: []string{"prod"}}
-	if !ok || !cmp.Equal(p, want) {
+	if !ok || !cmp.Equal(p, want, ignoreView) {
 		t.Errorf("Authenticate = %+v, %v; want %+v, true", p, ok, want)
 	}
 }
@@ -227,6 +237,35 @@ func TestFromContext(t *testing.T) {
 	p, ok := FromContext(newContext(context.Background(), want))
 	if !ok || !cmp.Equal(p, want) {
 		t.Errorf("FromContext = %+v, %v; want %+v, true", p, ok, want)
+	}
+}
+
+// ignoreView ignores the Principal fields that carry the key's directory
+// entry, which TestStore checks on their own.
+var ignoreView = cmpopts.IgnoreFields(Principal{}, "Tenant", "Budgets", "Source")
+
+// TestNewPrincipal: a Principal's Tenant is the tenant with the key alone,
+// its rate limit the key's or else the tenant's, and its budgets shared.
+func TestNewPrincipal(t *testing.T) {
+	keyLimit := &config.RateLimit{RequestsPerMinute: 5}
+	tenant := &config.Tenant{
+		ID: "acme", Policy: "gold", RateLimit: config.RateLimit{RequestsPerMinute: 60},
+		Keys: []config.APIKey{{ID: "k1", Tags: []string{"prod"}}, {ID: "k2", Policy: "silver", RateLimit: keyLimit}},
+	}
+	scopes := []budget.Scope{{Name: "acme/day"}}
+	p1 := NewPrincipal(tenant, &tenant.Keys[0], scopes, SourceDatabase)
+	p2 := NewPrincipal(tenant, &tenant.Keys[1], nil, SourceConfig)
+	if p1.RateLimit.RequestsPerMinute != 60 || p2.RateLimit != *keyLimit {
+		t.Errorf("rate limits %+v, %+v; want the tenant's, then the key's", p1.RateLimit, p2.RateLimit)
+	}
+	if p1.Tenant.Policy != "gold" || len(p1.Tenant.Keys) != 1 || p1.Tenant.Keys[0].ID != "k1" ||
+		len(p2.Tenant.Keys) != 1 || p2.Tenant.Keys[0].Policy != "silver" || p1.Source != SourceDatabase || &p1.Budgets[0] != &scopes[0] {
+		t.Errorf("views %+v, %+v", p1, p2)
+	}
+	tenant.Keys[0].Tags[0] = "mutated"
+	tenant.Policy = "changed"
+	if p1.Tags[0] != "prod" || p1.Tenant.Keys[0].Tags[0] != "prod" || p1.Tenant.Policy != "gold" {
+		t.Error("the Principal shares the tenant's slices")
 	}
 }
 

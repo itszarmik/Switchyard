@@ -65,7 +65,7 @@ func (g *snapshot) Embeddings(ctx context.Context, ex Exchange) {
 	estIn := rec.estIn(res.Model)
 	// The policy's deny, allow, require_tags and cost cap apply; nothing
 	// else of it does, since embeddings never change models.
-	tenant := g.tenants[rec.tenant]
+	tenant := *rec.caller
 	_, span := tracing.Start(ctx, tracing.SpanPolicy)
 	eff, perr := g.policy.Resolve(tenant, rec.keyID, policy.Request{
 		Model: req.Model(), KeyID: rec.keyID, KeyTags: keyTags(tenant, rec.keyID),

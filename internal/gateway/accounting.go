@@ -60,36 +60,6 @@ const (
 	utilizationTimeout = time.Second
 )
 
-// principal identifies a caller: a tenant and one of its keys.
-type principal struct{ tenant, key string }
-
-// budgetScopes returns the budget scopes of every tenant's keys, and every
-// scope once, in config order.
-func budgetScopes(tenants []config.Tenant) (map[principal][]budget.Scope, []budget.Scope) {
-	byKey := make(map[principal][]budget.Scope)
-	var all []budget.Scope
-	seen := make(map[string]bool)
-	for _, t := range tenants {
-		if len(t.Budgets) == 0 {
-			continue
-		}
-		for _, k := range t.Keys {
-			scopes := budget.ScopesFor(t, k.ID)
-			if len(scopes) == 0 {
-				continue
-			}
-			byKey[principal{t.ID, k.ID}] = scopes
-			for _, s := range scopes {
-				if !seen[s.Name] {
-					seen[s.Name] = true
-					all = append(all, s)
-				}
-			}
-		}
-	}
-	return byKey, all
-}
-
 // parseTags parses the X-Switchyard-Tags header: at most 10 k=v pairs,
 // comma-separated, with optional spaces around each key and value. Keys
 // match ^[a-z0-9][a-z0-9_.-]{0,31}$ and appear once; values are 1 to 64
@@ -230,7 +200,7 @@ func (g *snapshot) estimate(rec *record, d *catalog.Deployment) int64 {
 //
 // An admission is traced as a tracing.SpanBudgetAdmit span.
 func (g *snapshot) admitBudget(ctx context.Context, ex Exchange, rec *record) bool {
-	scopes := g.scopes[principal{rec.tenant, rec.keyID}]
+	scopes := rec.scopes
 	if len(scopes) == 0 || len(rec.plan.entries) == 0 {
 		return true
 	}
@@ -459,7 +429,7 @@ func (r *record) settle() {
 // switchyard_budget_store_errors_total when the store failed) and the
 // usage ledger still records the cost as overhead.
 func (r *record) chargeOverhead(amount int64) {
-	scopes := r.g.scopes[principal{r.tenant, r.keyID}]
+	scopes := r.scopes
 	if amount <= 0 || len(scopes) == 0 || r.g.offline {
 		return
 	}
@@ -607,10 +577,12 @@ func addTokens(c *prometheus.CounterVec, d *catalog.Deployment, t usage.Tokens) 
 }
 
 // identify records who is calling, from the principal the auth middleware
-// stored in the context.
+// stored in the context: its ids, and the tenant and budget scopes of the
+// directory entry it authenticated with (see knownCaller).
 func (r *record) identify() {
 	if p, ok := auth.FromContext(r.ctx); ok {
 		r.tenant, r.keyID, r.authenticated = p.TenantID, p.KeyID, true
+		r.caller, r.scopes = p.Tenant, p.Budgets
 	}
 }
 
@@ -725,7 +697,7 @@ var budgetUtilizationDesc = prometheus.NewDesc("switchyard_budget_utilization_ra
 	[]string{"scope"}, nil)
 
 // budgetCollector reports each budget's utilization as it is at scrape
-// time, read from the budget store, for the budgets of the snapshot in
+// time, read from the budget store, for the budgets of the directory in
 // force. If the store fails, the remaining budgets are left out of that
 // scrape.
 type budgetCollector struct{ g *Gateway }
@@ -736,13 +708,14 @@ func (c budgetCollector) Describe(ch chan<- *prometheus.Desc) { ch <- budgetUtil
 // Collect implements prometheus.Collector.
 func (c budgetCollector) Collect(ch chan<- prometheus.Metric) {
 	g := c.g.current()
-	if len(g.allScopes) == 0 {
+	scopes := g.directory().BudgetScopes()
+	if len(scopes) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), utilizationTimeout)
 	defer cancel()
 	now := g.now()
-	for _, s := range g.allScopes {
+	for _, s := range scopes {
 		spent, err := g.budgets.Spent(ctx, s, now)
 		if err != nil {
 			g.metrics.budgetStoreErrors.Inc()

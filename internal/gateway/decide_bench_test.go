@@ -58,7 +58,7 @@ func routeBenchGateway(tb testing.TB) *Gateway {
 }
 
 // routeBenchRequest is a coding request of about 2 KB with tools.
-func routeBenchRequest(tb testing.TB) (*routeRequest, int) {
+func routeBenchRequest(tb testing.TB, g *Gateway) (*routeRequest, int) {
 	tb.Helper()
 	body := `{"model":"auto","tools":[{"type":"function","function":{"name":"run_tests"}}],"messages":[` +
 		`{"role":"system","content":"You are a careful senior engineer."},` +
@@ -70,8 +70,12 @@ func routeBenchRequest(tb testing.TB) (*routeRequest, int) {
 		tb.Fatal(err)
 	}
 	maxTokens, hasMax := req.MaxTokens()
+	p, ok := g.current().directory().Caller("t1", "k1")
+	if !ok {
+		tb.Fatal("the directory has no key k1 of t1")
+	}
 	return &routeRequest{
-		model: req.Model(), header: http.Header{}, chat: req, tenant: "t1", keyID: "k1",
+		model: req.Model(), header: http.Header{}, chat: req, tenant: "t1", keyID: "k1", caller: p.Tenant, scopes: p.Budgets,
 		size: len(body), maxTokens: maxTokens, hasMax: hasMax, outputs: chatOutputs(req),
 		required: req.RequiredCapabilities(),
 	}, len(body)
@@ -83,7 +87,7 @@ func routeBenchRequest(tb testing.TB) (*routeRequest, int) {
 // at p99).
 func BenchmarkRoute200(b *testing.B) {
 	g := routeBenchGateway(b)
-	rr, _ := routeBenchRequest(b)
+	rr, _ := routeBenchRequest(b, g)
 	ctx := context.Background()
 	if rt, e := g.current().route(ctx, EndpointChatCompletions, rr, &routed{}); e != nil || len(rt.served.Plan) == 0 {
 		b.Fatalf("route: %+v", e)
@@ -108,7 +112,7 @@ func TestRouteLatencyP99(t *testing.T) {
 		bound = 25 * time.Millisecond
 	}
 	g := routeBenchGateway(t)
-	rr, _ := routeBenchRequest(t)
+	rr, _ := routeBenchRequest(t, g)
 	ctx := context.Background()
 	for range 100 {
 		if _, e := g.current().route(ctx, EndpointChatCompletions, rr, &routed{}); e != nil {

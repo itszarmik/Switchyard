@@ -106,7 +106,7 @@ func TestMiddlewareAccepts(t *testing.T) {
 			if rec.Code != http.StatusNoContent {
 				t.Fatalf("status = %d, want %d; body %s", rec.Code, http.StatusNoContent, rec.Body)
 			}
-			if len(h.reached) != 1 || !cmp.Equal(h.reached[0], want) {
+			if len(h.reached) != 1 || !cmp.Equal(h.reached[0], want, ignoreView) {
 				t.Errorf("handler saw %+v, want one request as %+v", h.reached, want)
 			}
 			if got := rec.Header().Get("WWW-Authenticate"); got != "" {

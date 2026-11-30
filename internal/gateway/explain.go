@@ -32,7 +32,7 @@ func (g *snapshot) Explain(ctx context.Context, ex Exchange) {
 		rec.respondError(ex, Info{}, berr)
 		return
 	}
-	data, rt, e := g.explain(ctx, rec.tenant, rec.keyID, ex.Header(), body)
+	data, rt, e := g.explain(ctx, rec, ex.Header(), body)
 	if rt != nil {
 		rec.route, rec.requestedModel = rt, rt.requested
 	}
@@ -49,8 +49,20 @@ func (g *snapshot) Explain(ctx context.Context, ex Exchange) {
 // the Explanation as indented JSON followed by a newline, or the error
 // ChatCompletions would answer with. It is the explain endpoint's answer;
 // switchyard route explain calls it on an Options.Offline gateway.
+//
+// The caller is the key keyID of tenant in the directory in force; a key
+// the directory does not know is explained as a caller of tenant without
+// key settings or budgets, and an unknown tenant as one with the default
+// policy.
 func (g *snapshot) ExplainRequest(ctx context.Context, tenant, keyID string, header http.Header, body []byte) ([]byte, *Error) {
-	data, _, e := g.explain(ctx, tenant, keyID, header, body)
+	rec := &record{tenant: tenant, keyID: keyID, caller: noTenant}
+	dir := g.directory()
+	if p, ok := dir.Caller(tenant, keyID); ok {
+		rec.caller, rec.scopes = p.Tenant, p.Budgets
+	} else if t, _, ok := dir.Tenant(tenant); ok {
+		rec.caller = t
+	}
+	data, _, e := g.explain(ctx, rec, header, body)
 	return data, e
 }
 
@@ -58,13 +70,13 @@ func (g *snapshot) ExplainRequest(ctx context.Context, tenant, keyID string, hea
 // body, deadline header), routes it as a dry run and encodes the full
 // decision's explanation. In observe mode that is the decision the
 // gateway would make, not the pinned one it serves.
-func (g *snapshot) explain(ctx context.Context, tenant, keyID string, header http.Header, body []byte) ([]byte, *routed, *Error) {
+func (g *snapshot) explain(ctx context.Context, caller *record, header http.Header, body []byte) ([]byte, *routed, *Error) {
 	tags, ok := parseTags(header)
 	if !ok {
 		return nil, nil, invalidTags()
 	}
 	ex := &headerOnly{h: header}
-	rec := &record{tenant: tenant, keyID: keyID, tags: tags}
+	rec := &record{tenant: caller.tenant, keyID: caller.keyID, tags: tags, caller: caller.caller, scopes: caller.scopes}
 	var rr routeRequest
 	endpoint := EndpointChatCompletions
 	var shimErr *schema.RequestError

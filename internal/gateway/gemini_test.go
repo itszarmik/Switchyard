@@ -315,7 +315,7 @@ func TestGeminiBilledFailureCharged(t *testing.T) {
 			if got := testutil.ToFloat64(e.g.metrics.cost.WithLabelValues("a", "m")); got != 0.0002 {
 				t.Errorf("cost_usd_total{a} = %v, want 0.0002", got)
 			}
-			scope := e.g.current().scopes[principal{"t1", "k1"}][0]
+			scope := e.g.current().testScopes("t1", "k1")[0]
 			if spent, _ := e.store.Spent(context.Background(), scope, e.now); spent != want {
 				t.Errorf("budget spent %d µUSD, want %d (every billed attempt)", spent, want)
 			}
@@ -353,7 +353,7 @@ func TestGeminiBilledFailureAfterCommit(t *testing.T) {
 		t.Errorf("event tokens %+v known %v estimated %v cost %s overhead %s; want %+v, known, 0.0014, no overhead",
 			ev.Tokens, ev.UsageKnown, ev.UsageEstimated, ev.Cost, ev.OverheadCost, want)
 	}
-	scope := e.g.current().scopes[principal{"t1", "k1"}][0]
+	scope := e.g.current().testScopes("t1", "k1")[0]
 	if spent, _ := e.store.Spent(context.Background(), scope, e.now); spent != 1400 {
 		t.Errorf("budget spent %d µUSD, want 1400", spent)
 	}

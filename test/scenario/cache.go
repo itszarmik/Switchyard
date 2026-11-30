@@ -195,6 +195,7 @@ func (g *CacheGateway) Purge(t testing.TB, body string) (int, int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := g.client.Do(req)
 	if err != nil {
 		t.Fatal(err)

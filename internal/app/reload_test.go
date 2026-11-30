@@ -92,6 +92,9 @@ func (e *reloadEnv) do(method, url, bearer, body string) (int, string) {
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := e.c.Do(req)
 	if err != nil {
 		e.t.Fatal(err)
@@ -530,30 +533,48 @@ func TestReloadRejectedAfterStage(t *testing.T) {
 }
 
 // TestReloadBetweenAuthAndGateway: a reload committed after a request
-// authenticated against the old keys, and before it reaches the gateway
-// (the hook stands in for the rate limiter, where a request can wait), is
-// served by the new snapshot only if the new configuration still has its
-// key and tenant; otherwise it gets 401 invalid_api_key and no upstream
-// call.
+// authenticated against the old directory, and before it reaches the
+// gateway (the hook stands in for the rate limiter, where a request can
+// wait). The request keeps the directory entry it authenticated with, so
+// one whose key or tenant the reload removed finishes, like a request in
+// flight during a revocation, while the next request with a removed key
+// gets 401 (a key moved to another tenant authenticates as that one). One whose policy the reload removed gets 401 invalid_api_key and
+// no upstream call: no key is served under a snapshot without its policy.
 func TestReloadBetweenAuthAndGateway(t *testing.T) {
 	keep, keepHash := genKey(t)
 	revoke, revokeHash := genKey(t)
-	original := func(u string) string { return reloadYAML(u, []string{"m1"}, []string{keepHash, revokeHash}, "") }
+	withPolicy := func(yaml string) string {
+		return strings.Replace(yaml, "  - id: test\n", "  - id: test\n    policy: gold\n", 1) + "policies:\n  - {id: gold}\n"
+	}
+	original := func(u string) string {
+		return withPolicy(reloadYAML(u, []string{"m1"}, []string{keepHash, revokeHash}, ""))
+	}
 	e := newReloadEnv(t, original)
 	tests := []struct {
 		name, key string
 		next      string
 		want      int
+		// after is the status of the next request with the key.
+		after int
 	}{
-		{"key revoked", revoke, reloadYAML(e.up.BaseURL(), []string{"m1"}, []string{keepHash}, ""), http.StatusUnauthorized},
-		{"tenant removed", keep, strings.Replace(original(e.up.BaseURL()), "  - id: test\n", "  - id: other\n", 1), http.StatusUnauthorized},
-		{"key kept", keep, reloadYAML(e.up.BaseURL(), []string{"m1"}, []string{keepHash}, ""), http.StatusOK},
+		{"key revoked", revoke, withPolicy(reloadYAML(e.up.BaseURL(), []string{"m1"}, []string{keepHash}, "")), http.StatusOK, http.StatusUnauthorized},
+		{"tenant removed", keep, strings.Replace(original(e.up.BaseURL()), "  - id: test\n", "  - id: other\n", 1), http.StatusOK, http.StatusOK},
+		{"policy removed", keep, reloadYAML(e.up.BaseURL(), []string{"m1"}, []string{keepHash, revokeHash}, ""), http.StatusUnauthorized, http.StatusOK},
+		{"key kept", keep, withPolicy(reloadYAML(e.up.BaseURL(), []string{"m1"}, []string{keepHash}, "")), http.StatusOK, http.StatusOK},
 	}
 	var chat http.Handler
 	for _, r := range openaiapi.Routes(e.app.gw, openaiapi.Options{}) {
 		if r.Endpoint == gateway.EndpointChatCompletions {
 			chat = r.Handler
 		}
+	}
+	send := func(h http.Handler, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"m1","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -569,18 +590,16 @@ func TestReloadBetweenAuthAndGateway(t *testing.T) {
 				}
 				chat.ServeHTTP(w, r)
 			})
-			h := auth.Middleware(e.app.reload.keys, auth.Options{})(hook)
-			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-				strings.NewReader(`{"model":"m1","messages":[{"role":"user","content":"hi"}]}`))
-			req.Header.Set("Authorization", "Bearer "+tt.key)
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := send(auth.Middleware(e.app.reload.dir.holder, auth.Options{})(hook), tt.key)
 			if rec.Code != tt.want {
 				t.Fatalf("status %d %s, want %d", rec.Code, rec.Body, tt.want)
 			}
 			calls := len(e.up.Requests()) - upstream
 			if tt.want == http.StatusUnauthorized && (calls != 0 || !strings.Contains(rec.Body.String(), `"code":"invalid_api_key"`)) {
 				t.Errorf("%d upstream calls, body %s; want none and invalid_api_key", calls, rec.Body)
+			}
+			if rec := send(auth.Middleware(e.app.reload.dir.holder, auth.Options{})(chat), tt.key); rec.Code != tt.after {
+				t.Errorf("the next request: status %d %s, want %d", rec.Code, rec.Body, tt.after)
 			}
 		})
 	}

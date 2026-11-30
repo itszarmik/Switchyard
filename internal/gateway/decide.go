@@ -57,8 +57,12 @@ type routeRequest struct {
 	// chat shim of a legacy completion; nil assesses nothing.
 	chat *schema.ChatRequest
 	// tenant and keyID identify the caller; tags are its attribution tags.
+	// caller is the caller's view of its tenant, and scopes its budget
+	// scopes (see knownCaller).
 	tenant, keyID string
 	tags          map[string]string
+	caller        *config.Tenant
+	scopes        []budget.Scope
 	// size is the body's length; images and inline its image parts and
 	// their inline bytes.
 	size, images, inline int
@@ -187,7 +191,7 @@ func (g *snapshot) routePolicy(endpoint string, rr *routeRequest, rt *routed) (*
 		rt.assessment = quality.Assessment{Category: quality.CategoryGeneral}
 	}
 
-	tenant := g.tenants[rr.tenant]
+	tenant := *rr.caller
 	preq := policy.Request{
 		Model:          rr.model,
 		Task:           rt.assessment.Category,
@@ -231,8 +235,8 @@ func (g *snapshot) routePolicy(endpoint string, rr *routeRequest, rt *routed) (*
 func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed, preq policy.Request) (*routed, *Error) {
 	ctx, span := tracing.Start(ctx, tracing.SpanRoute)
 	defer span.End()
-	tenant := g.tenants[rr.tenant]
-	remaining, soft := g.budgetState(ctx, rr.tenant, rr.keyID)
+	tenant := *rr.caller
+	remaining, soft := g.budgetState(ctx, rr.scopes)
 	downgrade := ""
 	if rt.auto && soft != nil {
 		eff, err := g.policy.ResolveDowngraded(tenant, rr.keyID, preq, soft.SoftProfile)
@@ -377,8 +381,7 @@ func (g *snapshot) baselineModel(id string) (*catalog.Model, *Error) {
 // downgraded. An offline gateway has no store: it treats every budget as
 // untouched, with its whole limit left and its soft threshold not
 // crossed, as a fresh gateway would find it.
-func (g *snapshot) budgetState(ctx context.Context, tenant, keyID string) (int64, *budget.Scope) {
-	scopes := g.scopes[principal{tenant, keyID}]
+func (g *snapshot) budgetState(ctx context.Context, scopes []budget.Scope) (int64, *budget.Scope) {
 	if len(scopes) == 0 {
 		return -1, nil
 	}

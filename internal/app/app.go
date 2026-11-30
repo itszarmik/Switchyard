@@ -9,9 +9,16 @@
 // The admin listener adds GET /admin/v1/providers, the deployments'
 // health, GET /admin/v1/usage, the usage report of any tenant, and
 // POST /admin/v1/cache/purge, which purges a tenant's cache entries, and
-// POST /admin/v1/reload, which reloads the configuration (see Reload), to
-// its built-in routes. With server.admin_token set, every /admin/v1/*
-// route requires it. Reloads and purges write an audit line.
+// POST /admin/v1/reload, which reloads the configuration (see Reload),
+// and the control plane's /admin/v1/tenants and /admin/v1/keys
+// (controlplane.Admin), to its built-in routes. With server.admin_token
+// set, every /admin/v1/* route requires it. Reloads, purges and
+// control-plane writes write an audit line.
+//
+// Requests authenticate against a directory of tenants and keys (see
+// directory): the configuration's and, with control_plane.enabled, those
+// of the control plane's tables in the ledger's Postgres, loaded before
+// the server starts and kept current by a controlplane.Syncer.
 //
 // Every authenticated public route runs behind the per-address limit on
 // failed authentications, authentication, and the key's request rate
@@ -103,6 +110,10 @@ type App struct {
 	// is the cache instance's client, if any.
 	gw         *gateway.Gateway
 	cacheRedis *redis.Client
+	// dir is the directory of tenants and keys, with the control plane's
+	// Syncer; cp is the control plane's store, if it is on.
+	dir *directory
+	cp  controlPlaneStorage
 	// reload is the hot reload state (see Reload); budgetFailClosed is
 	// budgets.fail_mode closed in the configuration in force, for the
 	// budget store's readiness check.
@@ -233,12 +244,15 @@ type storage struct {
 	redis      *redis.Client
 	cache      gateway.CacheOptions
 	cacheRedis *redis.Client
+	// cp is the control plane's store, with control_plane.enabled.
+	cp controlPlaneStorage
 }
 
 // storageOpener opens the storage for New; tests replace openStorage.
 type storageOpener func(cfg *config.Config, reg prometheus.Registerer, logger *slog.Logger) (storage, error)
 
-// openStorage opens the usage ledger and the budget store.
+// openStorage opens the usage ledger, the budget store, the caches'
+// storage and, with control_plane.enabled, the control plane's store.
 func openStorage(cfg *config.Config, reg prometheus.Registerer, logger *slog.Logger) (storage, error) {
 	led, err := newLedger(cfg.Storage.Ledger, reg, logger)
 	if err != nil {
@@ -257,7 +271,17 @@ func openStorage(cfg *config.Config, reg prometheus.Registerer, logger *slog.Log
 		}
 		return storage{}, err
 	}
-	return storage{ledger: led, budgets: budgets, redis: rdb, cache: caches, cacheRedis: cacheRdb}, nil
+	cp, err := openControlPlane(cfg)
+	if err != nil {
+		closeLedger(led, logger)
+		for _, c := range []*redis.Client{rdb, cacheRdb} {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+		return storage{}, err
+	}
+	return storage{ledger: led, budgets: budgets, redis: rdb, cache: caches, cacheRedis: cacheRdb, cp: cp}, nil
 }
 
 // newApp is New with the storage opened by open and the clock clk. The log
@@ -351,8 +375,24 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 		return nil, err
 	}
 	led, rdb := st.ledger, st.redis
-	a := &App{log: logger, srv: srv, ledger: led, redis: rdb, cacheRedis: st.cacheRedis, tracing: tp, clock: clk,
+	a := &App{log: logger, srv: srv, ledger: led, redis: rdb, cacheRedis: st.cacheRedis, cp: st.cp, tracing: tp, clock: clk,
 		pricesRearm: make(chan struct{}, 1)}
+	// The directory every request authenticates against: the
+	// configuration's tenants and, with the control plane on, the
+	// database's, fully loaded before the server starts.
+	dir, err := newDirectory(cfg, registry, logger, clk.now)
+	if err != nil {
+		_ = a.closeStorage(context.Background())
+		return nil, err
+	}
+	a.dir = dir
+	if err := dir.start(st.cp, cfg); err != nil {
+		_ = a.closeStorage(context.Background())
+		return nil, err
+	}
+	if st.cp.store != nil {
+		srv.AddReadinessCheck("control_plane", dir.ready)
+	}
 	a.budgetFailClosed.Store(cfg.Budgets.FailMode == config.BudgetFailClosed)
 	a.limits.Store(ratelimit.NewLimits(cfg))
 	enf, af, err := a.newRateLimits(rdb, registry)
@@ -380,6 +420,7 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 		Clock: clk.now, Ledger: led, Budgets: st.budgets, BudgetStoreCheck: budgetCheck, ConfigVersion: snap.Version(),
 		Cache: st.cache, PromptCache: promptCacheStorage(cfg, rdb), Streams: enf,
 		PropagateTrace: cfg.Telemetry.Tracing.Enabled && cfg.Telemetry.Tracing.PropagateUpstream,
+		Directory:      dir.holder.Load,
 	})
 	if err != nil {
 		_ = a.closeStorage(context.Background())
@@ -401,9 +442,7 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 	if a.shadow != nil {
 		gw.SetShadow(a.shadow)
 	}
-	store := auth.NewStore(cfg.Tenants)
-	keys := auth.NewKeyring(store)
-	authenticate := auth.Middleware(keys, auth.Options{Guard: af.Check})
+	authenticate := auth.Middleware(dir.holder, auth.Options{Guard: af.Check})
 	// Every authenticated public route: authentication, with the limit on
 	// failed authentications per client address, then the key's request
 	// rate. Instrument goes
@@ -431,6 +470,7 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 	srv.HandleAdmin("GET /admin/v1/providers", gw.ProvidersHandler())
 	srv.HandleAdmin("GET /admin/v1/usage", usageapi.AdminHandler(led, usageOpts))
 	srv.HandleAdmin("POST /admin/v1/cache/purge", gw.CachePurgeHandler())
+	dir.adminRoutes(srv, st.cp)
 	total, lastSuccess, err := newReloadMetrics(registry)
 	if err != nil {
 		_ = a.closeStorage(context.Background())
@@ -442,7 +482,7 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 		return nil, err
 	}
 	a.reload = reloader{
-		start: cfg, cfg: cfg, running: snap.Version(), secrets: cfg.SecretValues(), keys: keys,
+		start: cfg, cfg: cfg, running: snap.Version(), secrets: cfg.SecretValues(), dir: dir,
 		stage:     gw.StageAt,
 		hasShadow: a.shadow != nil, hasSemantic: semanticEnabled(cfg),
 		now: time.Now, total: total, lastSuccess: lastSuccess, priceSwitches: priceSwitches,
@@ -455,7 +495,8 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 		"sources", snap.Sources(),
 		"providers", len(cfg.Providers),
 		"models", len(cfg.Models),
-		"api_keys", store.Len(),
+		"api_keys", dir.holder.Load().Len(),
+		"control_plane", cfg.ControlPlane.Enabled,
 	)
 	for _, w := range snap.Warnings() {
 		// A warning about an environment or flag override has no file.
@@ -783,6 +824,12 @@ func closeLedger(l ledger, logger *slog.Logger) {
 // the Redis client. It returns the ledger's error, which names the events
 // that could not be written.
 func (a *App) closeStorage(ctx context.Context) error {
+	if a.dir != nil {
+		a.dir.stop()
+	}
+	if a.cp.close != nil {
+		a.cp.close()
+	}
 	err := a.ledger.Close(ctx)
 	if err != nil {
 		a.log.Error("usage ledger: events were lost at shutdown", "error", err)

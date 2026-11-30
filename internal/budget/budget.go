@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"time"
 
@@ -97,13 +98,45 @@ func ScopesFor(t config.Tenant, keyID string) []Scope {
 				continue
 			}
 			s.KeyID = keyID
-			s.Name = t.ID + "/key:" + keyID + "/" + b.Window
+			s.Name = keyScopeName(t.ID, keyID, b.Window)
 		default:
 			s.Name = t.ID + "/" + b.Window
 		}
 		out = append(out, s)
 	}
 	return out
+}
+
+// keyScopeName is the name of the key budget of tenant's key keyID over
+// window.
+func keyScopeName(tenant, keyID, window string) string {
+	return tenant + "/key:" + keyID + "/" + window
+}
+
+// KeyScoper returns a function that returns ScopesFor(t, keyID) for any
+// keyID other than "", with the limits computed once, for building the
+// scopes of many keys of one tenant. When t has no key budgets, every key
+// gets the same slice, which callers must not modify.
+func KeyScoper(t config.Tenant) func(keyID string) []Scope {
+	tmpl := ScopesFor(t, "-")
+	perKey := false
+	for _, s := range tmpl {
+		perKey = perKey || s.KeyID != ""
+	}
+	if !perKey {
+		tmpl = slices.Clip(tmpl)
+		return func(string) []Scope { return tmpl }
+	}
+	return func(keyID string) []Scope {
+		out := slices.Clone(tmpl)
+		for i := range out {
+			if out[i].KeyID != "" {
+				out[i].KeyID = keyID
+				out[i].Name = keyScopeName(t.ID, keyID, out[i].Window)
+			}
+		}
+		return out
+	}
 }
 
 // priceRat returns the exact value of p, or 0 if it is not set.

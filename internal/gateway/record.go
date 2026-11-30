@@ -13,6 +13,7 @@ import (
 
 	"switchyard/internal/budget"
 	"switchyard/internal/catalog"
+	"switchyard/internal/config"
 	"switchyard/internal/health"
 	"switchyard/internal/providers"
 	"switchyard/internal/reqctx"
@@ -92,6 +93,11 @@ type record struct {
 	tenant, keyID string
 	authenticated bool
 	tags          map[string]string
+	// caller is the caller's view of its tenant and scopes its budget
+	// scopes, from the directory entry it authenticated with (see
+	// knownCaller); caller is never nil once knownCaller has passed.
+	caller *config.Tenant
+	scopes []budget.Scope
 	// status is the HTTP status the client was sent, once it was.
 	status int
 	// model is the resolved catalog model, the baseline of the savings.
@@ -189,20 +195,39 @@ func (g *snapshot) newRecord(ctx context.Context, endpoint string) *record {
 	return r
 }
 
-// knownCaller reports whether the request's caller is one of the
-// snapshot's keys. A request authenticates against the key store before
-// it loads the gateway's snapshot, and a reload swaps the two one after
-// the other, so a request that authenticated just before a reload with a
-// key it revoked, or of a tenant it removed, can meet a snapshot that does
-// not know it. Such a request is answered 401 invalid_api_key, as the auth
-// middleware answers an unknown key, before it is routed or charged, and
-// records no usage event. A request without a Principal (the gateway used
-// without the auth middleware) is not checked.
+// noTenant is the tenant of a request without a Principal: no policy,
+// budgets or rate limit of its own.
+var noTenant = &config.Tenant{}
+
+// knownCaller resolves the request's caller and reports whether the
+// snapshot can serve it. A request keeps the directory entry it
+// authenticated with (auth.Principal.Tenant and Budgets), so it sees one
+// consistent tenant for its whole life, even if a reload or the control
+// plane changes or removes the tenant or key meanwhile: a revocation stops
+// new requests, and those in flight finish. A Principal made by hand,
+// without an entry, is looked up in the directory in force, and refused
+// when the directory does not know it.
+//
+// The caller's policy must be one the snapshot defines. A request
+// authenticates before it loads the gateway's snapshot, and a reload
+// commits the snapshot before it swaps the directory, so a request that
+// authenticated just before a reload with a key whose policy the reload
+// removed can meet a snapshot without that policy. Such a request, like
+// an unknown one, is answered 401 invalid_api_key, as the auth middleware
+// answers an unknown key, before it is routed or charged, and records no
+// usage event. A request without a Principal (the gateway used without
+// the auth middleware) is not checked.
 func (g *snapshot) knownCaller(ex Exchange, rec *record) bool {
 	if !rec.authenticated {
+		rec.caller = noTenant
 		return true
 	}
-	if _, ok := g.keys[principal{rec.tenant, rec.keyID}]; ok {
+	if rec.caller == nil {
+		if p, ok := g.directory().Caller(rec.tenant, rec.keyID); ok {
+			rec.caller, rec.scopes = p.Tenant, p.Budgets
+		}
+	}
+	if rec.caller != nil && g.policy.Known(*rec.caller, rec.keyID) {
 		return true
 	}
 	rec.authenticated = false

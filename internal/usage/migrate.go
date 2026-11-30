@@ -118,3 +118,16 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, ms []migration) ([]int, er
 	}
 	return applied, nil
 }
+
+// Migrate applies the embedded migrations the database at pool lacks
+// (see migrate): the ledger's tables and the control plane's (0005), in
+// one schema_migrations history. NewPostgresLedger runs it at startup;
+// the control plane's store runs it too, so that it never depends on the
+// order the two start in. It returns the versions it applied.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) ([]int, error) {
+	ms, err := loadMigrations(migrationFiles, "migrations")
+	if err != nil {
+		return nil, err
+	}
+	return migrate(ctx, pool, ms)
+}

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"switchyard/internal/auth"
 	"switchyard/internal/config"
@@ -97,7 +98,7 @@ func TestKeysGenerate(t *testing.T) {
 			}
 			p, ok := auth.NewStore(snap.Config().Tenants).Authenticate(g.key)
 			want := auth.Principal{TenantID: tt.wantTenant, KeyID: wantKeyID}
-			if !ok || !cmp.Equal(p, want) {
+			if !ok || !cmp.Equal(p, want, cmpopts.IgnoreFields(auth.Principal{}, "Tenant", "Budgets", "Source")) {
 				t.Errorf("Authenticate = %+v, %v; want %+v, true", p, ok, want)
 			}
 		})

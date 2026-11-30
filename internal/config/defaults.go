@@ -165,6 +165,7 @@ func applyDefaults(c *Config, explicit func(path string) bool) {
 	applyPromptCacheDefaults(c)
 	applyRateLimitDefaults(c, explicit)
 	applyTracingDefaults(&c.Telemetry.Tracing, explicit)
+	setDefault(&c.ControlPlane.PollInterval, Duration(DefaultControlPlanePollInterval))
 }
 
 // applyPolicyDefaults fills substitution, routing_mode and on_unmet on every
@@ -187,11 +188,16 @@ func applyPolicyDefaults(ps []Policy, explicit func(path string) bool) {
 // budgets.fail_mode.
 func applyBudgetDefaults(c *Config) {
 	for i := range c.Tenants {
-		for j := range c.Tenants[i].Budgets {
-			setDefault(&c.Tenants[i].Budgets[j].OnExhausted, defaultOnExhausted)
-		}
+		applyTenantBudgetDefaults(&c.Tenants[i])
 	}
 	setDefault(&c.Budgets.FailMode, defaultBudgetFailMode)
+}
+
+// applyTenantBudgetDefaults fills on_exhausted on every budget of t.
+func applyTenantBudgetDefaults(t *Tenant) {
+	for j := range t.Budgets {
+		setDefault(&t.Budgets[j].OnExhausted, defaultOnExhausted)
+	}
 }
 
 // applyRoutingDefaults fills the routing section; see applyDefaults.

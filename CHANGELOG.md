@@ -4,6 +4,99 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
+## Unreleased
+
+Adds a dynamic control plane: tenants and API keys issued, changed,
+rotated and revoked at runtime through the admin API, stored in the
+ledger's Postgres and synced to every replica within about a second.
+
+### Dynamic control plane (P14)
+
+- New config section `control_plane` (`enabled`, `poll_interval`,
+  `max_staleness`). `enabled` requires `storage.ledger.driver: postgres`
+  and a restart to change; the other two are reloadable.
+- Migration 0005 adds `cp_tenants`, `cp_keys` and the `cp_version`
+  sequence to the ledger's database, in the same `schema_migrations`
+  history.
+- New admin endpoints (docs/admin-api.md): `GET`/`POST /admin/v1/tenants`,
+  `GET`/`PATCH`/`DELETE /admin/v1/tenants/{id}`,
+  `GET`/`POST /admin/v1/tenants/{id}/keys`,
+  `GET`/`PATCH`/`DELETE /admin/v1/keys/{id}` and
+  `POST /admin/v1/keys/{id}/rotate`. Strict JSON bodies, cursor
+  pagination, `ETag` and `If-Match`, the OpenAI-shaped error envelope, and
+  an audit line for every write. The listings include the config's
+  tenants and keys as `"source": "config"`, read only (writes get 409
+  `read_only_source`); with the control plane off they still work, and
+  writes answer 404 `control_plane_disabled`.
+- Database tenants have the config tenant's fields (policy, rate limit,
+  budgets) and the same validation; keys have tags, a policy, a rate limit
+  and an optional expiry. Keys are generated server side (the plaintext is
+  returned once; only the SHA-256 and a last-four hint are stored) or
+  created from a hash. Rotation copies the key's settings and gives the
+  old key an optional grace period; deleting a tenant revokes its keys.
+- Every write bumps a global version under an advisory lock and sends a
+  Postgres NOTIFY; each replica applies the changed rows on its LISTEN
+  connection and polls every `poll_interval` as a safety net. The
+  replica that served a write answers once it has applied it.
+- Authentication now runs against an immutable directory that merges the
+  config's tenants and keys with the database's, outside the gateway's
+  snapshot, so control-plane changes never rebuild the adapters. A request
+  keeps the tenant and key settings it authenticated with: in-flight
+  requests finish after a revocation or a reload, and new ones are refused
+  at once. A request whose policy a reload removed is still refused with
+  401.
+- IDs and hashes are unique across sources; a reload that adds a colliding
+  id or hash, or removes a policy or soft profile a database entry names,
+  makes that entry skipped (fail closed), logged and counted.
+- When Postgres is unreachable a replica keeps its last directory; with
+  `max_staleness` set (at least 1s and 3 × `poll_interval`), database keys
+  are refused once the last successful sync started longer ago than that,
+  with 503 `control_plane_stale` and `Retry-After: 1`. Such refusals, and
+  expired keys (401), do not count as failed authentications, so config
+  keys keep working from the same address.
+- A replica reloads every tenant and key every 5 minutes, and at once when
+  the database's version goes back (a restore or a failover), replacing
+  what it holds (`trigger="full"` and `"regression"`).
+- Write responses carry `X-Switchyard-Applied: true|false`: whether a sync
+  that started after the write had succeeded on the replica that served it
+  before answering.
+- A replica refuses to sync from a database whose installation id
+  (`cp_meta`, written once by migration 0005) differs from the one it
+  started with (`result="wrong_installation"`, ERROR log), and its admin
+  writes answer 503 `control_plane_unavailable` meanwhile (and before the
+  first load); new read-only `GET /admin/v1/control-plane` shows the id
+  and whether writes are accepted. The control plane needs PostgreSQL 13
+  or later.
+- A key's own expiry (`expires_at`) and a rotation's grace end
+  (`grace_until`) are separate: the key stops at the earlier, a retried
+  rotation keeps the own expiry for the new key, and a grace end never
+  grows. `expires_at` must be between 1970-01-01 and 9999-12-31.
+- Rotation copies the key's settings inside its write, does not pass on a
+  grace-period expiry, and refuses revoked or expired keys (409
+  `key_inactive`). A colliding id addresses the config's entry; the
+  database's is reached with `?source=database`. Listings page in byte
+  order (`COLLATE "C"` ids).
+- **Admin API hardening (every `/admin/v1/*` route):** a request carrying
+  `Origin`, or a `Sec-Fetch-Site` other than `none` or `same-origin`, gets
+  403 `cross_site_request`, and a request with a body that is not
+  `Content-Type: application/json` gets 415 `unsupported_media_type`, both
+  audited; on a loopback admin listener, a `Host` other than a loopback
+  name gets 403 `invalid_host` (DNS rebinding). The header checks run
+  before the admin token's; the media-type check runs after it, so a
+  client without the token gets 401 with nothing read. This stops a web page from reaching a loopback admin
+  listener without a token. Scripts that POST to the admin API (cache purge, say)
+  must send `Content-Type: application/json`.
+- `switchyard_budget_utilization_ratio` still covers the config's budgets
+  only; the database's are enforced all the same (their spend is in the
+  usage report).
+- New metrics: `switchyard_control_plane_version`,
+  `switchyard_control_plane_syncs_total{trigger,result}`,
+  `switchyard_control_plane_last_sync_timestamp_seconds`,
+  `switchyard_control_plane_principals{source,kind}`,
+  `switchyard_control_plane_skipped_total{reason}` and
+  `switchyard_control_plane_stale_rejections_total`. `/readyz` gains a
+  `control_plane` check until the first full load.
+
 ## v0.6.0 (2026-11-29)
 
 Adds OpenAI's Responses API (`POST /v1/responses`), stateless, on every

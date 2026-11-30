@@ -36,19 +36,25 @@ func applyRateLimitDefaults(c *Config, explicit func(path string) bool) {
 	if !isSet(pathAuthFailures) {
 		setDefault(&c.RateLimits.AuthFailuresPerMinute, DefaultAuthFailuresPerMinute)
 	}
+	for i := range c.Tenants {
+		applyTenantRateLimitDefaults(&c.Tenants[i], indexPath("tenants", i)+".", isSet)
+	}
+}
+
+// applyTenantRateLimitDefaults fills the burst of t's rate_limit and of
+// its keys' rate_limits, unless isSet reports that the file set it: isSet
+// gets the path of the burst, prefix followed by the path within t (such
+// as "rate_limit.burst").
+func applyTenantRateLimitDefaults(t *Tenant, prefix string, isSet func(path string) bool) {
 	burst := func(path string, l *RateLimit) {
 		if !isSet(path + ".burst") {
 			setDefault(&l.Burst, DefaultBurst(l.RequestsPerMinute))
 		}
 	}
-	for i := range c.Tenants {
-		t := &c.Tenants[i]
-		base := indexPath("tenants", i)
-		burst(base+".rate_limit", &t.RateLimit)
-		for j := range t.Keys {
-			if l := t.Keys[j].RateLimit; l != nil {
-				burst(indexPath(base+".keys", j)+".rate_limit", l)
-			}
+	burst(prefix+"rate_limit", &t.RateLimit)
+	for j := range t.Keys {
+		if l := t.Keys[j].RateLimit; l != nil {
+			burst(indexPath(prefix+"keys", j)+".rate_limit", l)
 		}
 	}
 }

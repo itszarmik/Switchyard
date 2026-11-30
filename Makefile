@@ -309,7 +309,7 @@ eval-live: build ## Run eval against real providers (needs EVAL_CONFIG, EVAL_CAN
 # tests in test/integration stop and restart the test project's Postgres
 # and cache Redis through SWITCHYARD_TEST_COMPOSE.
 TEST_COMPOSE_PROJECT ?= switchyard-test
-INTEGRATION_PKGS     ?= ./internal/usage/... ./internal/budget/... ./internal/cache/... ./internal/ratelimit/... ./test/integration/...
+INTEGRATION_PKGS     ?= ./internal/usage/... ./internal/budget/... ./internal/cache/... ./internal/ratelimit/... ./internal/controlplane/... ./test/integration/...
 INTEGRATION_FLAGS    ?= -race -count=1 -p 1 -timeout 20m
 TEST_POSTGRES_DSN    := postgres://switchyard:switchyard@127.0.0.1:5433/switchyard?sslmode=disable
 TEST_REDIS_URL       := redis://127.0.0.1:6380/0

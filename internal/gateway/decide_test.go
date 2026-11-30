@@ -421,7 +421,7 @@ func TestSoftBudgetDowngrade(t *testing.T) {
 	if r := e.do(EndpointChatCompletions, hiBody, HeaderDifficulty, "0.6"); r.info.Model != "medium" || r.info.RouteReason != reasonCheapest {
 		t.Fatalf("before the threshold: %+v", r.info)
 	}
-	scope := e.g.current().scopes[principal{"t1", "k1"}][0]
+	scope := e.g.current().testScopes("t1", "k1")[0]
 	if _, err := e.store.Admit(context.Background(), []budget.Scope{scope}, 600_000, e.now); err != nil {
 		t.Fatal(err)
 	}

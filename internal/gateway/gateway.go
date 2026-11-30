@@ -37,6 +37,7 @@ import (
 	"switchyard/internal/budget"
 	"switchyard/internal/catalog"
 	"switchyard/internal/config"
+	"switchyard/internal/controlplane"
 	"switchyard/internal/health"
 	"switchyard/internal/policy"
 	"switchyard/internal/providers"
@@ -104,6 +105,14 @@ type Options struct {
 	// (telemetry.tracing.propagate_upstream). Like the rest of
 	// telemetry, it is read once, by New, and kept across reloads.
 	PropagateTrace bool
+	// Directory returns the tenants and keys in force (DESIGN §17.2): the
+	// app's controlplane.Holder, which the control plane and reloads
+	// update without rebuilding the snapshot. A request takes its tenant
+	// and budget scopes from the Principal it authenticated as; the
+	// directory serves requests whose Principal was made by hand, explain,
+	// purge and the budget gauge. Nil means the configuration's tenants:
+	// each snapshot then builds a directory of its own from them.
+	Directory func() *controlplane.Directory
 	// Offline makes a gateway for explaining routing decisions without
 	// live state (switchyard route explain): every deployment counts as
 	// healthy, latency estimates come from the catalog's hints, and every
@@ -122,7 +131,9 @@ type Options struct {
 // the response caches with their coalescer and write pool, the
 // prompt-cache affinity store, and the shadow runner. The config-derived part (snapshot) is immutable and is replaced
 // as a whole by Reload: the catalog, the adapters, the policy engine, the
-// router, the routing settings and the budget scopes. Each request loads
+// router and the routing settings. The tenants, keys and budget scopes
+// live in a directory beside it (Options.Directory), which changes
+// without a rebuild of the snapshot. Each request loads
 // the current snapshot once, when it starts, and uses it to the end, so a
 // reload never changes a request in flight.
 type Gateway struct {
@@ -149,6 +160,8 @@ type shared struct {
 	now         func() time.Time
 	// offline is Options.Offline.
 	offline bool
+	// dir is Options.Directory, or nil.
+	dir func() *controlplane.Directory
 
 	// shadow takes the shadow samples, or is nil (see SetShadow).
 	shadow Shadow
@@ -184,31 +197,33 @@ type snapshot struct {
 	// batch holds the tracker changes this snapshot makes, applied when
 	// it is put in force.
 	batch *health.Batch
-	// keys holds every tenant and key of the configuration, so that a
-	// request authenticated against another configuration's keys is
-	// refused (see knownCaller).
-	keys map[principal]struct{}
+	// static is the directory of the configuration's tenants, without
+	// Options.Directory; nil with it.
+	static *controlplane.Directory
 
-	// scopes maps each tenant and key to the budgets that apply to its
-	// requests, and allScopes lists every budget scope once, for the
-	// utilization gauge. failClosed is budgets.fail_mode closed.
-	scopes        map[principal][]budget.Scope
-	allScopes     []budget.Scope
+	// failClosed is budgets.fail_mode closed.
 	failClosed    bool
 	failMode      string
 	configVersion string
 
 	// policy resolves each request's effective policy; assessor rates its
-	// difficulty; router plans it. tenants maps each tenant id to its
-	// config, for the policy.
+	// difficulty; router plans it.
 	policy   *policy.Engine
 	assessor quality.Assessor
 	router   *router.Router
-	tenants  map[string]config.Tenant
 }
 
 // current returns the snapshot in force.
 func (g *Gateway) current() *snapshot { return g.cur.Load() }
+
+// directory returns the tenants and keys in force: Options.Directory's,
+// or the snapshot's own.
+func (g *snapshot) directory() *controlplane.Directory {
+	if g.dir != nil {
+		return g.dir()
+	}
+	return g.static
+}
 
 // Model is one entry of the model list.
 type Model struct {
@@ -242,6 +257,7 @@ func New(opts Options) (*Gateway, error) {
 		offline:     opts.Offline,
 		streams:     opts.Streams,
 		propagate:   opts.PropagateTrace,
+		dir:         opts.Directory,
 	}
 	if sh.budgets == nil {
 		sh.budgets = budget.NewMemoryStore()
@@ -326,12 +342,8 @@ func (g *Gateway) build(cfg *config.Config, configVersion string, at time.Time) 
 	if s.failClosed {
 		s.failMode = config.BudgetFailClosed
 	}
-	s.scopes, s.allScopes = budgetScopes(cfg.Tenants)
-	s.keys = make(map[principal]struct{})
-	for _, t := range cfg.Tenants {
-		for _, k := range t.Keys {
-			s.keys[principal{t.ID, k.ID}] = struct{}{}
-		}
+	if g.dir == nil {
+		s.static = controlplane.Build(controlplane.BuildOptions{Config: cfg})
 	}
 	// The batch returns the existing handle of every deployment and
 	// provider the tracker knows, so their state carries over. It
@@ -357,10 +369,6 @@ func (g *Gateway) build(cfg *config.Config, configVersion string, at time.Time) 
 		tracker = nil
 	}
 	s.router = router.New(cat, tracker, s.routing)
-	s.tenants = make(map[string]config.Tenant, len(cfg.Tenants))
-	for _, t := range cfg.Tenants {
-		s.tenants[t.ID] = t
-	}
 	return s, nil
 }
 

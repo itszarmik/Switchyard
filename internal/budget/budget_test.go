@@ -59,6 +59,37 @@ func TestScopesFor(t *testing.T) {
 	}
 }
 
+// TestKeyScoper: KeyScoper gives every key the scopes ScopesFor gives it,
+// and keys of a tenant without key budgets share one slice.
+func TestKeyScoper(t *testing.T) {
+	tenant := config.Tenant{
+		ID: "acme",
+		Budgets: []config.Budget{
+			{Scope: "tenant", Window: "month", LimitUSD: price(t, "2000"), SoftAt: 0.8, SoftProfile: "cheap", OnExhausted: "block"},
+			{Scope: "key", Window: "day", LimitUSD: price(t, "1.5"), OnExhausted: "notify"},
+		},
+	}
+	scoper := KeyScoper(tenant)
+	for _, k := range []string{"k1", "k2", "a-much-longer-key-id"} {
+		if diff := cmp.Diff(ScopesFor(tenant, k), scoper(k)); diff != "" {
+			t.Errorf("KeyScoper(%s) (-ScopesFor +got):\n%s", k, diff)
+		}
+	}
+	a, b := scoper("k1"), scoper("k2")
+	a[1].Name = "changed"
+	if b[1].Name != "acme/key:k2/day" {
+		t.Errorf("keys with key budgets share their scopes: %+v", b)
+	}
+	tenant.Budgets = tenant.Budgets[:1]
+	scoper = KeyScoper(tenant)
+	if a, b := scoper("k1"), scoper("k2"); &a[0] != &b[0] || cap(a) != len(a) {
+		t.Error("keys of a tenant without key budgets do not share one clipped slice")
+	}
+	if got := KeyScoper(config.Tenant{ID: "empty"})("k"); len(got) != 0 {
+		t.Errorf("no budgets: %v, want none", got)
+	}
+}
+
 func TestMicroCeiling(t *testing.T) {
 	tests := []struct {
 		limit string

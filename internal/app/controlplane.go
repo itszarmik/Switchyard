@@ -1,0 +1,174 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"switchyard/internal/config"
+	"switchyard/internal/controlplane"
+	"switchyard/internal/server"
+)
+
+// The dynamic control plane (DESIGN §17.2). Every request authenticates
+// against the directory in a controlplane.Holder: the configuration's
+// tenants merged with the control plane's database part. A reload rebuilds
+// it from the new configuration and the database part it already holds;
+// each sync of the control plane rebuilds it from the configuration in
+// force and the new database part. Both go through directory.mu, so
+// neither loses the other's change, and neither rebuilds the gateway's
+// snapshot (whose adapters, with their connection pools, stay).
+
+// controlPlaneStartTimeout bounds connecting to the control plane's
+// database and the full load at startup.
+const controlPlaneStartTimeout = 30 * time.Second
+
+// controlPlaneStorage is what openStorage opens for the control plane:
+// its store and the notifications of its changes. Both are nil with the
+// control plane off.
+type controlPlaneStorage struct {
+	store    controlplane.Store
+	listener controlplane.Listener
+	// close releases the store's connections, or is nil.
+	close func()
+}
+
+// openControlPlane connects to the control plane's database (the
+// ledger's) and applies its migrations, when control_plane.enabled. The
+// error never includes the DSN.
+func openControlPlane(cfg *config.Config) (controlPlaneStorage, error) {
+	if !cfg.ControlPlane.Enabled {
+		return controlPlaneStorage{}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), controlPlaneStartTimeout)
+	defer cancel()
+	s, err := controlplane.NewPostgresStore(ctx, cfg.Storage.Ledger.DSN.Value())
+	if err != nil {
+		return controlPlaneStorage{}, fmt.Errorf("app: control_plane: cannot open the control plane's tables in the ledger's database: %w", err)
+	}
+	return controlPlaneStorage{store: s, listener: s, close: s.Close}, nil
+}
+
+// directory is the App's directory state.
+type directory struct {
+	holder  *controlplane.Holder
+	metrics *controlplane.Metrics
+	log     *slog.Logger
+	now     func() time.Time
+	// syncer is the control plane's Syncer, or nil with it off; loaded
+	// is set once its full load is in force, for /readyz.
+	syncer *controlplane.Syncer
+	loaded atomic.Bool
+
+	// mu serializes rebuilds; cfg is the configuration in force and data
+	// the database part in force (nil with the control plane off).
+	mu   sync.Mutex
+	cfg  *config.Config
+	data *controlplane.Data
+	// current is the configuration in force, for the admin API, which
+	// reads it without mu.
+	current atomic.Pointer[config.Config]
+}
+
+// newDirectory builds the directory of cfg's tenants, before the control
+// plane's data is loaded.
+func newDirectory(cfg *config.Config, reg prometheus.Registerer, logger *slog.Logger, now func() time.Time) (*directory, error) {
+	m, err := controlplane.NewMetrics(reg)
+	if err != nil {
+		return nil, fmt.Errorf("app: %w", err)
+	}
+	d := &directory{metrics: m, log: logger.With("component", "control_plane"), now: now, cfg: cfg}
+	d.current.Store(cfg)
+	d.holder = controlplane.NewHolder(d.build(nil))
+	return d, nil
+}
+
+// build returns the directory of d.cfg and data, with d.mu held (or
+// before d is shared).
+func (d *directory) build(previous *controlplane.Directory) *controlplane.Directory {
+	o := controlplane.BuildOptions{
+		Config: d.cfg, Data: d.data, Now: d.now, Metrics: d.metrics, Logger: d.log, Previous: previous,
+		MaxStaleness: d.cfg.ControlPlane.MaxStaleness.Std(),
+	}
+	if d.syncer != nil {
+		o.LastSync = d.syncer.LastSync()
+	}
+	return controlplane.Build(o)
+}
+
+// setConfig puts the directory of cfg, and the database part in force, in
+// force: for a reload, after the gateway's snapshot is committed.
+func (d *directory) setConfig(cfg *config.Config) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cfg = cfg
+	d.current.Store(cfg)
+	d.holder.Store(d.build(d.holder.Load()))
+	if d.syncer != nil {
+		d.syncer.SetPollInterval(cfg.ControlPlane.PollInterval.Std())
+	}
+}
+
+// setData puts the directory of the configuration in force and data in
+// force: the Syncer's Publish.
+func (d *directory) setData(data *controlplane.Data) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.data = data
+	d.holder.Store(d.build(d.holder.Load()))
+}
+
+// start starts the control plane's Syncer on cp, when the control plane
+// is on: its full load is in force when start returns, so the replica
+// never serves without the database's keys.
+func (d *directory) start(cp controlPlaneStorage, cfg *config.Config) error {
+	if cp.store == nil {
+		return nil
+	}
+	d.syncer = controlplane.NewSyncer(controlplane.SyncerOptions{
+		Source: cp.store, Listener: cp.listener, PollInterval: cfg.ControlPlane.PollInterval.Std(),
+		Publish: d.setData, Metrics: d.metrics, Logger: d.log, Now: d.now,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), controlPlaneStartTimeout)
+	defer cancel()
+	if err := d.syncer.Start(ctx); err != nil {
+		d.syncer = nil
+		return fmt.Errorf("app: control_plane: the full load failed (the database must be reachable at startup): %w", err)
+	}
+	d.loaded.Store(true)
+	return nil
+}
+
+// ready is the control_plane readiness check: not ready before the full
+// load. A failing sync afterwards keeps the replica ready, since its
+// directory keeps serving (and the configuration's keys always work);
+// switchyard_control_plane_last_sync_timestamp_seconds shows it.
+func (d *directory) ready(context.Context) error {
+	if !d.loaded.Load() {
+		return errors.New("the control plane's tenants and keys are not loaded yet")
+	}
+	return nil
+}
+
+// stop stops the Syncer.
+func (d *directory) stop() {
+	if d.syncer != nil {
+		d.syncer.Close()
+	}
+}
+
+// adminRoutes registers the control plane's admin API on srv.
+func (d *directory) adminRoutes(srv *server.Server, cp controlPlaneStorage) {
+	admin := controlplane.NewAdmin(controlplane.AdminOptions{
+		Store: cp.store, Config: d.current.Load, Directory: d.holder.Load, Syncer: d.syncer, Now: d.now,
+	})
+	for _, r := range admin.Routes() {
+		srv.HandleAdmin(r.Pattern, r.Handler)
+	}
+}

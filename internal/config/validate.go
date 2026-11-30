@@ -119,7 +119,7 @@ func (st *loadState) validate(c *Config) {
 	models, modelPaths := st.validateModels(c.Models, providers)
 	profiles := st.validateProfiles(&c.Routing)
 	st.validateAliases(c.Aliases, models, modelPaths, profiles)
-	st.validateTenants(c.Tenants)
+	st.validateTenants(c.Tenants, c.ControlPlane.Enabled)
 	st.validateBudgets(&c.Budgets)
 	st.validateRouting(&c.Routing)
 	st.checkProviderTimeouts(c.Providers, c.Routing.RequestTimeout)
@@ -131,6 +131,7 @@ func (st *loadState) validate(c *Config) {
 	st.validatePromptCache(c)
 	st.validateRateLimits(c)
 	st.validateTracing(&c.Telemetry.Tracing)
+	st.validateControlPlane(c)
 	st.checkLiteralSecrets(c)
 }
 
@@ -533,12 +534,22 @@ func (st *loadState) validateModels(ms []Model, providers map[string]string) (mo
 
 // validateTenants checks the tenants and their API keys. Key ids and key
 // hashes must be unique across all tenants. A hash is never echoed: a bad
-// one may be a plaintext key pasted into the wrong field.
-func (st *loadState) validateTenants(ts []Tenant) {
+// one may be a plaintext key pasted into the wrong field. No tenants is
+// worth a warning only without the control plane, which adds its own.
+func (st *loadState) validateTenants(ts []Tenant, controlPlane bool) {
 	if len(ts) == 0 {
-		st.warnAt("tenants", msgNoTenants)
+		if !controlPlane {
+			st.warnAt("tenants", msgNoTenants)
+		}
 		return
 	}
+	st.validateTenantEntries(ts)
+}
+
+// validateTenantEntries checks each of ts, at tenants[i]: its id, its
+// keys' ids, hashes and tags, and its budgets. Ids and hashes must be
+// unique within ts.
+func (st *loadState) validateTenantEntries(ts []Tenant) {
 	tenantIDs := make(map[string]string) // id -> path of its first definition
 	keyIDs := make(map[string]string)
 	hashes := make(map[string]string)

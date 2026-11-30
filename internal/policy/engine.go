@@ -410,6 +410,15 @@ func firstMatch(rules []rule, r *Request, keyID, requested string) *rule {
 	return nil
 }
 
+// Known reports whether the base policy of tenant's key keyID is
+// defined: the key's policy when it sets one, else the tenant's, else the
+// "default" policy or the built-in defaults. Resolve fails for a key
+// whose base policy is not.
+func (e *Engine) Known(tenant config.Tenant, keyID string) bool {
+	_, err := e.base(tenant, keyID)
+	return err == nil
+}
+
 // base returns the base policy of the key keyID of tenant.
 func (e *Engine) base(tenant config.Tenant, keyID string) (*compiled, error) {
 	id := tenant.Policy

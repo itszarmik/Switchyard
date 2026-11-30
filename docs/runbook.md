@@ -48,6 +48,7 @@ prompts, responses, API keys, the admin token, DSNs or Redis passwords.
 - Dependencies: [Cache Redis down](#cache-redis-down) ·
   [State Redis down (budgets and rate limits)](#state-redis-down-budgets-and-rate-limits) ·
   [Postgres down](#postgres-down) ·
+  [Control plane not syncing](#control-plane-not-syncing) ·
   [Embedding deployment down](#embedding-deployment-down)
 - Providers: [Provider outage and open breakers](#provider-outage-and-open-breakers) ·
   [Every candidate failing: 503 no_healthy_upstream](#every-candidate-failing-503-no_healthy_upstream) ·
@@ -172,6 +173,93 @@ startup.
    is about 16 minutes). Raise `storage.ledger.queue_size` (restart
    required) if that is too short; queued events cost memory.
 4. Do not restart gateways while the queue is deep unless you must.
+
+With `control_plane.enabled`, see also
+[Control plane not syncing](#control-plane-not-syncing).
+
+## Control plane not syncing
+
+**Admin requests refused with 403 `invalid_host`.** A loopback admin
+listener accepts only `Host: localhost`, `127.0.0.1` or `[::1]` (DNS-rebinding
+protection). Reach it through a port-forward to localhost (`ssh -L
+9090:127.0.0.1:9090 host`, `kubectl port-forward`), not through a hostname or
+a proxy that rewrites `Host`. A listener on other interfaces (with the admin
+token) does not check `Host`.
+
+**Symptom.** A tenant or key created, changed or revoked through the admin
+API (docs/admin-api.md) does not take effect on some replicas; or, with
+`control_plane.max_staleness` set, the control plane's keys get `503
+control_plane_stale` (with `Retry-After: 1`) while the config's keys work.
+
+**Signal.** `switchyard_control_plane_syncs_total{result="error"}` rises;
+`time() - switchyard_control_plane_last_sync_timestamp_seconds` grows; a
+WARN line `control plane: sync failed` when it starts (and INFO `sync
+recovered` when it ends); `switchyard_control_plane_version` differs between
+replicas; `switchyard_control_plane_stale_rejections_total` rises with
+`max_staleness`. Entries skipped after a reload show in
+`switchyard_control_plane_skipped_total{reason}` and with `"skipped"` in the
+admin listings.
+
+**Impact.** Each replica keeps serving its last directory: keys it knew keep
+working, changes since then wait. With `max_staleness`, the control plane's
+keys are refused once the last successful sync started longer ago than that;
+those refusals are not counted as failed authentications, so clients sharing
+an address with them are not locked out, and the config's keys keep working.
+Admin writes fail with 503 `control_plane_unavailable` while Postgres is
+down, and change nothing.
+
+**What to do.**
+
+1. Fix Postgres as in [Postgres down](#postgres-down); replicas catch up on
+   their own within `control_plane.poll_interval` (default 5s), and their
+   LISTEN connections reconnect.
+2. If only some replicas lag while syncs succeed, notifications are being
+   lost (a connection pooler in transaction mode drops LISTEN): changes
+   still arrive within `poll_interval`. Point the DSN at Postgres directly,
+   or lower `poll_interval`.
+3. A skipped entry (`id_collision`, `hash_collision`, `dangling_policy`,
+   `dangling_profile`) is the config winning after a reload: rename or
+   delete the database entry, or restore the policy or profile it names.
+4. A replica **starting** while Postgres is down exits, as the ledger
+   does: the control plane's tenants and keys must be loaded before it is
+   ready.
+
+**After a restore or a failover.** Restoring the database from a backup, or
+failing over to an asynchronous standby, can take its history back: rows
+the replicas applied vanish, and new writes reuse versions they have seen.
+Each replica notices when the database's version is below its own and
+reloads everything at once (a WARN line `the database's version went back`,
+`switchyard_control_plane_syncs_total{trigger="regression"}`), and every
+replica also reloads everything every 5 minutes (`trigger="full"`), which
+catches the case the version check cannot see (a standby whose sequence ran
+ahead of the lost rows). So within 5 minutes at most, every replica matches
+the database. Two consequences:
+
+- A key the database lost (created after the backup, or in commits the
+  standby never got) stops authenticating at the reload. It cannot be
+  revoked, since it no longer exists; if its owner still needs it, create it
+  again (from its hash, `{"hash":"sha256:…"}`, if you kept it, so the client
+  needs no new key).
+- A key **revoked** after the backup comes back to life with the restore:
+  revoke it again. Review the audit lines (`action="key.revoke"`,
+  `"tenant.delete"`) since the backup's time.
+
+To converge at once rather than within 5 minutes, restart the gateways.
+
+**A replica refuses the database (`wrong_installation`).** Every replica
+remembers the installation id (`cp_meta`) of the database it loaded at
+startup, and refuses to sync from one with another id: an ERROR line
+`refusing to sync from another database`,
+`switchyard_control_plane_syncs_total{result="wrong_installation"}`. It keeps
+serving its last directory, which ages (and with `max_staleness` its
+database keys start getting 503). This means its DSN or DNS now points at
+another database: another environment's, or an empty one. If that is a
+mistake, fix the DSN or DNS; the replica recovers on its next poll. If you
+moved to a new database on purpose, restart the replicas: each loads the new
+installation at startup. Meanwhile its admin writes answer `503
+control_plane_unavailable` and change nothing (`GET /admin/v1/control-plane`:
+`"writable": false`). `GET /admin/v1/control-plane` shows the id each
+replica holds.
 
 ## Embedding deployment down
 
@@ -643,10 +731,13 @@ guessing; see [A key leaked](#a-key-leaked).
 
 A gateway key (`sy_...`) leaked into a repository, a log or a ticket.
 
-1. **Revoke it now.** Delete its entry (by `id`; the config holds only its
-   hash) from `tenants[].keys` and reload: `docker compose kill -s HUP
-   gateway` or `POST /admin/v1/reload`. The reload is atomic: requests in
-   flight finish, and from that moment the key gets 401. Check the reload
+1. **Revoke it now.** A control-plane key: `DELETE /admin/v1/keys/<id>`
+   (or `POST /admin/v1/keys/<id>/rotate` without a grace period, which
+   also issues its replacement); every replica refuses it within about a
+   second. A config key: delete its entry (by `id`; the config holds only
+   its hash) from `tenants[].keys` and reload: `docker compose kill -s HUP
+   gateway` or `POST /admin/v1/reload`. Either way requests in flight
+   finish, and from that moment the key gets 401. Check the reload
    response says `"result":"ok"`.
 2. **Issue a replacement** with `switchyard keys generate --tenant <id>
    --key-id <new-id>`, add its entry, reload, and hand the key to its

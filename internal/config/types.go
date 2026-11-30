@@ -58,6 +58,38 @@ type Config struct {
 	RateLimits RateLimits `yaml:"rate_limits"`
 	// Telemetry configures tracing (DESIGN §15.3).
 	Telemetry Telemetry `yaml:"telemetry"`
+	// ControlPlane adds tenants and API keys managed at runtime through
+	// the admin API, stored in Postgres beside the usage ledger (DESIGN
+	// §17.2). The tenants of this file stay as they are, read only.
+	ControlPlane ControlPlane `yaml:"control_plane"`
+}
+
+// ControlPlane configures the dynamic control plane (DESIGN §17.2):
+// tenants and keys created, changed and revoked through the admin API
+// (docs/admin-api.md), stored in the ledger's Postgres database and
+// synced into every replica's in-memory directory.
+type ControlPlane struct {
+	// Enabled turns the control plane on. It requires
+	// storage.ledger.driver postgres, whose database holds the tenants and
+	// keys. Changing it needs a restart. Default false: the admin API then
+	// lists the configuration's tenants and keys, and its writes answer
+	// 404 control_plane_disabled.
+	Enabled bool `yaml:"enabled"`
+	// PollInterval is how often each replica reads the changes since its
+	// last sync, the safety net under Postgres LISTEN/NOTIFY: a lost
+	// notification, or a connection pooler that drops LISTEN, delays a
+	// change by at most this long. At least 100ms. Default 5s.
+	PollInterval Duration `yaml:"poll_interval"`
+	// MaxStaleness, when set, refuses the control plane's keys once the
+	// replica's last successful sync started longer ago than this: for
+	// operators who prefer refusing a key to serving one that may have
+	// been revoked during a database outage. Such a request gets 503
+	// control_plane_stale with Retry-After, and does not count as a failed
+	// authentication, so the configuration's keys keep working, from the
+	// same client address too. At least 1s and at least 3 × poll_interval.
+	// Default 0: a replica keeps serving its last directory however old it
+	// is.
+	MaxStaleness Duration `yaml:"max_staleness"`
 }
 
 // Telemetry configures OpenTelemetry export.

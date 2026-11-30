@@ -471,10 +471,10 @@ func (g *snapshot) lookupExact(ctx, lctx context.Context, rec *record, req *sche
 // semantic layer under a blocking budget reads the store; when the store
 // fails, the budgets are unknown and the lookup goes ahead.
 func (g *snapshot) budgetExhausted(ctx context.Context, rec *record) bool {
-	if !blocks(g.scopes[principal{rec.tenant, rec.keyID}]) {
+	if !blocks(rec.scopes) {
 		return false
 	}
-	remaining, _ := g.budgetState(ctx, rec.tenant, rec.keyID)
+	remaining, _ := g.budgetState(ctx, rec.scopes)
 	return remaining == 0
 }
 
@@ -783,7 +783,7 @@ func (g *snapshot) purge(w http.ResponseWriter, r *http.Request) {
 		server.Audit(r, auditPurge, server.AuditRejected, slog.String("reason", "invalid_body"))
 		return
 	}
-	if _, ok := g.tenants[req.Tenant]; !ok || req.Tenant == "" {
+	if _, _, ok := g.directory().Tenant(req.Tenant); !ok || req.Tenant == "" {
 		apierror.WriteParam(w, http.StatusBadRequest, apierror.TypeInvalidRequest, "unknown_tenant",
 			"The tenant is missing or is not configured.", "tenant")
 		// An unknown tenant id is client input; it is not logged.

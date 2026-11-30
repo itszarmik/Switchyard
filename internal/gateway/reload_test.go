@@ -229,7 +229,7 @@ func TestUnknownCaller(t *testing.T) {
 				if evs := e.sink.events(); len(evs) != 0 {
 					t.Errorf("%d usage events, want none", len(evs))
 				}
-				scope := e.g.current().scopes[principal{"t1", "k1"}][0]
+				scope := e.g.current().testScopes("t1", "k1")[0]
 				if spent, err := e.store.Spent(context.Background(), scope, e.now); err != nil || spent != 0 {
 					t.Errorf("spent %d (%v), want 0", spent, err)
 				}

@@ -27,7 +27,7 @@ defaults, then the file and its includes, then the environment overrides
 
 **Reload.** SIGHUP or `POST /admin/v1/reload` applies a changed file
 without a restart, except for these keys and everything under them, which
-are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `prompt_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`. So do the
+are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `prompt_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`, `control_plane.enabled`. So do the
 features a reload turns on that are built only at startup: the semantic
 cache (`policies[].cache.semantic`), shadow sampling
 (`policies[].shadow.sample_rate`) and, with `storage.mode: redis`, a
@@ -69,6 +69,7 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | [`prompt_cache`](#prompt_cache) | object | - | `prompt_cache` holds the gateway-wide settings of the prompt-cache affinity store (DESIGN §11.4). Whether a request uses affinity or gets automatic cache breakpoints is set per policy (`policy.prompt_cache`). |
 | [`rate_limits`](#rate_limits) | object | - | `rate_limits` holds gateway-wide rate-limit settings; the limits themselves are per tenant and key. |
 | [`telemetry`](#telemetry) | object | - | `telemetry` configures tracing (DESIGN §15.3). |
+| [`control_plane`](#control_plane) | object | - | `control_plane` adds tenants and API keys managed at runtime through the admin API, stored in Postgres beside the usage ledger (DESIGN §17.2). The tenants of this file stay as they are, read only. |
 
 ## server
 
@@ -413,3 +414,13 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `telemetry.tracing.sample_ratio` | number | `0.05` | `sample_ratio` is the fraction of new traces sampled, in [0, 1]; a request that arrives with a sampled parent is always sampled (parent-based), so clients control sampling, and the trace `id` of their requests' spans and log lines, through the traceparent they send. Default 0.05. |
 | `telemetry.tracing.service_name` | string | `switchyard` | `service_name` is the service.name resource attribute. Default switchyard. |
 | `telemetry.tracing.propagate_upstream` | boolean | `false` | `propagate_upstream` sends the W3C traceparent of the gateway's upstream attempt span to providers, only with tracing enabled; tracestate and baggage are never sent, and nor is a client's own trace context. Default false: provider calls leave the trust boundary. |
+
+## control_plane
+
+`control_plane` adds tenants and API keys managed at runtime through the admin API, stored in Postgres beside the usage ledger (DESIGN §17.2). The tenants of this file stay as they are, read only.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `control_plane.enabled` | boolean | `false` | `enabled` turns the control plane on. It requires storage.ledger.driver postgres, whose database holds the tenants and keys. Changing it needs a restart. Default false: the admin API then lists the configuration's tenants and keys, and its writes answer 404 control_plane_disabled. |
+| `control_plane.poll_interval` | duration | `5s` | `poll_interval` is how often each replica reads the changes since its last sync, the safety net under Postgres LISTEN/NOTIFY: a lost notification, or a connection pooler that drops LISTEN, delays a change by at most this long. At least 100ms. Default 5s. |
+| `control_plane.max_staleness` | duration | `0` | `max_staleness`, when set, refuses the control plane's keys once the replica's last successful sync started longer ago than this: for operators who prefer refusing a key to serving one that may have been revoked during a database outage. Such a request gets 503 control_plane_stale with Retry-After, and does not count as a failed authentication, so the configuration's keys keep working, from the same client address too. At least 1s and at least 3 × poll_interval. Default 0: a replica keeps serving its last directory however old it is. |

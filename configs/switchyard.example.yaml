@@ -516,7 +516,8 @@ policies:
 # block budget they are admitted and settled at 1 micro-USD. catalog lint
 # flags them.
 # To revoke a key, delete its entry and reload (SIGHUP or POST
-# /admin/v1/reload): it gets 401 from then on.
+# /admin/v1/reload): it gets 401 from then on. With control_plane on,
+# tenants and keys can also be managed at runtime through the admin API.
 # The hashes below belong to keys nobody has: replace them with your own.
 tenants:
   - id: acme
@@ -549,6 +550,27 @@ tenants:
         window: day
         limit_usd: "50"
         on_exhausted: notify
+
+# The dynamic control plane (DESIGN §17.2, docs/admin-api.md): tenants and
+# keys created, changed and revoked at runtime through the admin API
+# (/admin/v1/tenants, /admin/v1/keys), stored in the ledger's Postgres
+# database and synced into every replica within about a second, with no
+# config edit or reload. The tenants above stay as they are, read only.
+# enabled needs storage.ledger.driver postgres, and a restart to change.
+# control_plane:
+#   enabled: true
+#   # Each replica also reads the changes this often, in case a
+#   # notification is lost (a connection pooler that drops LISTEN, say).
+#   # At least 100ms. Default 5s.
+#   poll_interval: 5s
+#   # When set (at least 1s and 3 x poll_interval), the database's keys
+#   # are refused, with 503 control_plane_stale and Retry-After, once the
+#   # replica's last successful sync started longer ago than this, so a
+#   # key revoked during a database outage is not served for long. Those
+#   # refusals do not count as failed authentications, so the keys above
+#   # keep working, from the same client address too. Default 0: keep
+#   # serving the last directory.
+#   max_staleness: 2m
 
 # Budget settings for every tenant.
 budgets:

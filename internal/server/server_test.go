@@ -861,7 +861,11 @@ func TestHandleAdmin(t *testing.T) {
 	s.HandleAdmin("GET /admin/v1/ping", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("pong"))
 	}))
-	if rec := serve(s.adminHandler, http.MethodGet, "/admin/v1/ping", nil); rec.Body.String() != "pong" {
+	req := httptest.NewRequest(http.MethodGet, "/admin/v1/ping", nil)
+	req.Host = "127.0.0.1:9090" // the loopback admin listener's own name
+	rec := httptest.NewRecorder()
+	s.adminHandler.ServeHTTP(rec, req)
+	if rec.Body.String() != "pong" {
 		t.Fatalf("admin route body = %q", rec.Body.String())
 	}
 	if rec := serve(s.publicHandler, http.MethodGet, "/admin/v1/ping", nil); rec.Code != http.StatusNotFound {
