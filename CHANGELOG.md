@@ -4,7 +4,7 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
-## Unreleased
+## v0.7.0 (2026-11-30)
 
 Adds a dynamic control plane: tenants and API keys issued, changed,
 rotated and revoked at runtime through the admin API, stored in the
