@@ -4,7 +4,7 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
-## Unreleased
+## v0.8.0 (2026-12-01)
 
 Cuts tail latency: hedged requests, and streaming requests coalesced like
 non-streaming ones.
