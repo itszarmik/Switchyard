@@ -94,6 +94,9 @@ const (
 	AttrDeployment  = attribute.Key("switchyard.deployment")
 	AttrOutcome     = attribute.Key("switchyard.outcome")
 	AttrRetryReason = attribute.Key("switchyard.retry_reason")
+	// AttrHedge marks the two attempts of a hedged request (DESIGN §14.9),
+	// each on its own span: primary or hedge.
+	AttrHedge = attribute.Key("switchyard.hedge")
 )
 
 // Span processor limits (batchProcessor): spans wait at most

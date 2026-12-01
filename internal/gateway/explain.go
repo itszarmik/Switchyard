@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"switchyard/internal/router"
 	"switchyard/internal/schema"
 )
 
@@ -80,6 +81,7 @@ func (g *snapshot) explain(ctx context.Context, caller *record, header http.Head
 	var rr routeRequest
 	endpoint := EndpointChatCompletions
 	var shimErr *schema.RequestError
+	sideFx := false
 	if schema.IsResponsesBody(body) {
 		// A Responses body is explained as POST /v1/responses routes it,
 		// capability view included (see responsesRoute).
@@ -96,6 +98,8 @@ func (g *snapshot) explain(ctx context.Context, caller *record, header http.Head
 		}
 		endpoint, shimErr = EndpointResponses, serr
 		rr = g.responsesRoute(ex, rec, req, chat, serr)
+		tools, _ := req.Field("tools")
+		sideFx = sideEffects(tools, false)
 	} else {
 		req, err := schema.DecodeChatRequest(body)
 		if err != nil {
@@ -105,6 +109,7 @@ func (g *snapshot) explain(ctx context.Context, caller *record, header http.Head
 			return nil, nil, e
 		}
 		rr = chatRoute(ex, rec, req, len(body))
+		sideFx = chatSideEffects(req)
 	}
 	rr.dryRun = true
 	rt, e := g.route(ctx, endpoint, &rr, &routed{})
@@ -114,11 +119,15 @@ func (g *snapshot) explain(ctx context.Context, caller *record, header http.Head
 		}
 		return nil, rt, e
 	}
+	exp := rt.full.Explanation
+	if rt.eff.Hedging.Enabled {
+		exp.Hedging = g.explainHedge(rt, rr.stream, sideFx)
+	}
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false) // reasons such as "quality 0.6 < 0.8" stay readable
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(rt.full.Explanation); err != nil {
+	if err := enc.Encode(exp); err != nil {
 		return nil, rt, internalError("Could not encode the explanation.")
 	}
 	return b.Bytes(), rt, nil
@@ -133,3 +142,55 @@ type headerOnly struct {
 
 // Header implements Exchange.
 func (x *headerOnly) Header() http.Header { return x.h }
+
+// Reasons an explanation gives for not hedging (router.HedgingInfo.Skip).
+const (
+	explainNoCandidate = "no candidate"
+	explainNoEstimate  = "no estimate"
+	explainTools       = "tools"
+	explainKeepalive   = "keepalive"
+)
+
+// explainHedge explains how the first attempt of the request routed as rt,
+// a stream or not, with side effects at the provider or not (see
+// sideEffects), would be hedged (see planHedge and tryHedge): on the
+// served plan's first deployment, after the delay its policy gives with
+// the replica's live latency statistics, to the candidate its live health
+// and the cost ratio would choose. A request that would not race says
+// why: tools, no estimate, keepalive (a keep-alive is due before the
+// delay ends) or no candidate. The budget gates (budget_ratio, the
+// request's budgets) are decided when the delay ends, so they are not
+// shown.
+func (g *snapshot) explainHedge(rt *routed, stream, sideFx bool) *router.HedgingInfo {
+	if len(rt.served.Plan) == 0 {
+		return nil
+	}
+	var p plan
+	for _, c := range rt.served.Plan {
+		p.entries = append(p.entries, planEntry{d: c.Deployment, health: g.deps[c.Deployment.ID], prov: g.provs[c.Deployment.Provider]})
+	}
+	rec := &record{}
+	rec.useRoute(rt)
+	primary := p.entries[0]
+	pol := rt.eff.Hedging
+	info := &router.HedgingInfo{Primary: primary.d.ID}
+	delay, source, ok := hedgeDelay(pol, primary.health, stream, rec.estOut)
+	if ok {
+		info.DelayMs, info.DelaySource = ms(delay), source
+	}
+	if j, _ := hedgeCandidate(&p, 0, g.costFits(rec, pol, g.estimate(rec, primary.d))); j >= 0 {
+		info.Candidate = p.entries[j].d.ID
+	}
+	ka := g.routing.StreamKeepalive.Std()
+	switch {
+	case sideFx:
+		info.Skip = explainTools
+	case !ok:
+		info.Skip = explainNoEstimate
+	case stream && ka > 0 && delay >= ka:
+		info.Skip = explainKeepalive
+	case info.Candidate == "":
+		info.Skip = explainNoCandidate
+	}
+	return info
+}

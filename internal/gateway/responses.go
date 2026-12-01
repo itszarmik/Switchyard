@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
 
 	"switchyard/internal/catalog"
 	"switchyard/internal/providers"
@@ -59,6 +58,8 @@ func (g *snapshot) Responses(ctx context.Context, ex Exchange) {
 	}
 	rec.requestedModel = req.Model()
 	rec.stream = req.Stream()
+	tools, _ := req.Field("tools")
+	rec.sideEffects = sideEffects(tools, false)
 	markStream(ctx, req.Stream())
 	chat, shimErr, terr := req.ChatRequest()
 	if terr != nil {
@@ -91,7 +92,7 @@ func (g *snapshot) Responses(ctx context.Context, ex Exchange) {
 	if shimErr != nil {
 		chat = nil
 	}
-	g.execute(ctx, ex, rec, g.responsesTry(ex, rec, req, chat))
+	g.execute(ctx, ex, rec, g.responsesStage(ex, rec, req, chat))
 }
 
 // responsesRoute describes a Responses request for routing: its chat
@@ -157,7 +158,7 @@ func (g *snapshot) nativeResponses(d *catalog.Deployment) bool {
 	return ok && d.ProviderType == "openai" && d.Capabilities.Has(schema.CapResponses)
 }
 
-// responsesTry returns the attempt function of a Responses request: a
+// responsesStage returns the stage function of a Responses request: a
 // native call on a deployment that serves the API, else the chat shim with
 // chat, the request translated (nil when only native deployments are
 // planned). Both paths share one shim converter and one passthrough, made
@@ -168,42 +169,39 @@ func (g *snapshot) nativeResponses(d *catalog.Deployment) bool {
 // OpenAI-wire deployment without capability stream_usage gets the request
 // without stream_options, as a chat request would reach it, and its
 // stream may then carry no usage.
-func (g *snapshot) responsesTry(ex Exchange, rec *record, req *schema.ResponsesRequest, chat *schema.ChatRequest) tryFunc {
+func (g *snapshot) responsesStage(ex Exchange, rec *record, req *schema.ResponsesRequest, chat *schema.ChatRequest) stageFunc {
 	conv := newResponsesShim(req, rec.requestedModel)
-	shim := g.chatTry(ex, rec, chat, conv)
+	shim := g.chatStage(ex, rec, chat, conv)
 	noUsage := shim
 	if chat != nil && chat.Stream() {
 		bare, _ := chat.Without("stream_options")
-		noUsage = g.chatTry(ex, rec, bare, conv)
+		noUsage = g.chatStage(ex, rec, bare, conv)
 	}
 	pass := &responsesPassthrough{}
-	return func(ctx context.Context, e *planEntry, info *Info) attempt {
+	return func(e *planEntry) staged {
 		d := e.d
 		if !g.nativeResponses(d) {
-			info.Shim = ShimChat
+			stage := shim
 			if d.ProviderType == "openai" && !d.Capabilities.Has(schema.CapStreamUsage) {
-				return noUsage(ctx, e, info)
+				stage = noUsage
 			}
-			return shim(ctx, e, info)
+			s := stage(e)
+			s.shim = ShimChat
+			return s
 		}
-		info.Shim = ""
-		info.Provider = d.Provider
-		// The answer is not a chat answer, so it is not offered for
-		// shadow comparison.
-		rec.shadow.native = true
 		r, dropped := req.Without(dropFields(e.dropped)...)
-		info.DroppedParams = dropped
-		rec.dropped = dropped
 		adapter := g.adapters[d.Provider].(providers.Responder)
 		rreq := &providers.ResponsesRequest{Responses: r, UpstreamModel: d.UpstreamModel, Header: ex.Header()}
+		// The answer is not a chat answer, so it is not offered for
+		// shadow comparison.
+		s := staged{provider: d.Provider, dropped: dropped, native: true, conv: pass}
 		if r.Stream() {
-			return g.streamAttempt(ctx, ex, rec, info, true, pass, func(ctx context.Context) (providers.Stream, error) {
-				return adapter.ResponsesStream(ctx, rreq)
-			})
+			s.wantUsage = true
+			s.open = func(ctx context.Context) (providers.Stream, error) { return adapter.ResponsesStream(ctx, rreq) }
+		} else {
+			s.call = func(ctx context.Context) (*providers.Response, error) { return adapter.Responses(ctx, rreq) }
 		}
-		start := time.Now()
-		resp, err := adapter.Responses(ctx, rreq)
-		return g.responseAttempt(ex, rec, start, resp, err, info, pass)
+		return s
 	}
 }
 

@@ -479,6 +479,33 @@ policies:
     require_tags: [zdr]
     baseline_model: claude-sonnet-5-5
     on_unmet: reject
+  # Interactive traffic where tail latency matters more than a few percent
+  # more calls: hedged requests (DESIGN §14.9). Uncomment to use it.
+  # - id: interactive
+  #   profile: fast
+  #   baseline_model: claude-sonnet-5-5
+  #   # When the first attempt has not reached its first token (a stream's
+  #   # first event, or a whole non-streaming answer) after the delay, a
+  #   # second starts on the next deployment of the plan, preferring
+  #   # another provider; the first to answer serves and the other is
+  #   # canceled, its estimated input charged as overhead. Only a
+  #   # governance rule's set.hedging can change it, replacing the block.
+  #   hedging:
+  #     enabled: true
+  #     # auto: the primary deployment's p95 time to first token on this
+  #     # replica (its last 256 answers; the catalog's latency_hint until
+  #     # 20 are measured; no hedge without either), or a duration such as
+  #     # 400ms. Default auto.
+  #     delay: auto
+  #     # The shortest delay auto may give. Default 50ms.
+  #     min_delay: 50ms
+  #     # The hedge's estimated cost may be at most this multiple of the
+  #     # primary's. Default 1.0: never a pricier deployment.
+  #     max_extra_cost_ratio: 1.0
+  #     # Hedges started from a deployment, at most this fraction of its
+  #     # requests over 10s (at least one), so a slow provider never
+  #     # doubles the traffic. Default 0.05.
+  #     budget_ratio: 0.05
 
 # Tenants own the gateway API keys that clients send as
 # "Authorization: Bearer sy_…". Config stores only each key's SHA-256 hash;

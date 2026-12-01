@@ -67,6 +67,11 @@ type metrics struct {
 	cacheLookupSeconds    *prometheus.HistogramVec
 	cacheCoalesced        prometheus.Counter
 	overheadUncharged     prometheus.Counter
+
+	// Tail latency (DESIGN §11.2, §14.9).
+	hedges                *prometheus.CounterVec
+	hedgeDelay            *prometheus.HistogramVec
+	cacheCoalescedStreams *prometheus.CounterVec
 }
 
 // similarityBuckets resolve the semantic similarities around the default
@@ -176,6 +181,19 @@ func newMetrics(reg prometheus.Registerer) (*metrics, error) {
 		Name: "switchyard_cache_overhead_uncharged_total",
 		Help: "Semantic cache embedding costs that could not be charged to the request's budgets, because the budget store failed or a blocking budget was already over its limit. The usage ledger still records them as overhead.",
 	})
+	m.hedges = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "switchyard_hedges_total",
+		Help: "Hedge races of requests whose policy enables hedging, by primary deployment and outcome: launched when the hedge starts, then won_primary, won_hedge, both_failed, canceled (deadline or client gone) or cut_keepalive; or why no hedge started: skipped_budget (budget_ratio spent), skipped_cost (max_extra_cost_ratio), skipped_saturated, skipped_breaker (breaker or rate-limit cooldown), skipped_spend (a blocking budget has no room for the hedge), skipped_no_candidate, skipped_no_estimate (delay auto without a measurement or usable hint), skipped_keepalive (a keep-alive due before the delay), skipped_tools (a hosted or server-side tool, which a second attempt could run twice).",
+	}, []string{"deployment", "outcome"})
+	m.hedgeDelay = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "switchyard_hedge_delay_seconds",
+		Help:    "Hedge delay in force for each hedge race, by primary deployment: the fixed hedging.delay, or the deployment's p95 time to first token (at least min_delay) for delay auto.",
+		Buckets: ttftBuckets,
+	}, []string{"deployment"})
+	m.cacheCoalescedStreams = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "switchyard_cache_coalesced_streams_total",
+		Help: "Streaming misses that joined an identical concurrent stream (in-process coalescing), by outcome: served (replayed and followed to its end), overflow (the shared buffer passed cache.max_entry_bytes before the follower sent anything; it made its own call), deadline (the leading request's deadline would have cut more than a tenth of the request's own timeout; it made its own call), lagged (the follower fell behind the buffer's window; its stream ended with an error event), leader_failed (the shared call failed before its first event; the follower made its own call), policy (the leading request's route was downgraded by a budget, or its deployment is not one the follower's policy permits; the follower made its own call), leader_gone (the shared stream stopped early without an error event of its own; the stream ended with one of the follower's); and, counted by the leading request, handed_off (its client went away while followers remained, so it kept the stream going for them, at most until its own deadline, the flight's cap).",
+	}, []string{"outcome"})
 	m.affinityLookups = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "switchyard_prompt_cache_affinity_total",
 		Help: "Prompt-cache affinity lookups of chat requests whose policy has prompt_cache.affinity on, by result (hit: a deployment holds a prefix of the request; miss; error: the store failed or timed out, served as a miss; skipped: the store's circuit is open after failures, served as a miss).",
@@ -235,6 +253,7 @@ func newMetrics(reg prometheus.Registerer) (*metrics, error) {
 		m.cost, m.tokens, m.savings, m.budgetRejections, m.budgetFallbackSkips, m.budgetStoreErrors, m.budgetNotices,
 		m.routeDecisions, m.routeRelaxations, m.routeDowngrades, m.projectedSavings,
 		m.cacheLookups, m.cacheWrites, m.cacheSimilarity, m.cacheLookupSeconds, m.cacheCoalesced, m.overheadUncharged,
+		m.hedges, m.hedgeDelay, m.cacheCoalescedStreams,
 		m.affinityLookups, m.affinityLookupSeconds, m.affinityRecords, m.breakpoints,
 	}
 	if err := registerAll(reg, collectors); err != nil {
@@ -264,8 +283,8 @@ func registerAll(reg prometheus.Registerer, collectors []prometheus.Collector) e
 func (m *metrics) registerHealth(reg prometheus.Registerer, t *health.Tracker, g *Gateway) error {
 	waiting := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "switchyard_cache_coalesce_waiting",
-		Help: "Requests waiting on another identical request's upstream call (in-process coalescing), at scrape time.",
-	}, func() float64 { return float64(g.cache.coalescer.Followers()) })
+		Help: "Requests waiting on another identical request's upstream call, or following its stream (in-process coalescing), at scrape time.",
+	}, func() float64 { return float64(g.cache.coalescer.Followers() + g.cache.streams.Followers()) })
 	if err := registerAll(reg, []prometheus.Collector{healthCollector{t: t}, budgetCollector{g: g}, waiting}); err != nil {
 		m.unregister(reg)
 		return err

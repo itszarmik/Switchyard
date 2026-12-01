@@ -57,6 +57,13 @@ type record struct {
 	// runAttempt), or nil. A request no upstream served is charged its
 	// estimate if it is set, and nothing otherwise.
 	sentTo *catalog.Deployment
+	// sentPlain is set when an attempt other than a hedge set sentTo, so
+	// that an unserved request is charged its admitted estimate (see
+	// unservedCharge).
+	sentPlain bool
+	// sentPlainEst is the largest estimate among those attempts, so that
+	// a fallback after a hedge race is charged for (see unservedCharge).
+	sentPlainEst int64
 	// billed lists the attempts the upstream answered and billed but that
 	// failed, with the exact usage they reported (see noteBilled). They are
 	// charged as overhead, on top of what served the request.
@@ -131,6 +138,11 @@ type record struct {
 	shadow shadowState
 	// cache is what the cache layer knows of a chat request.
 	cache cacheState
+	// hedge is what the hedge race of the request's first attempt did.
+	hedge hedgeRecord
+	// sideEffects is set when the request asks the provider to act on its
+	// own (hosted tools; see sideEffects), so it is never hedged.
+	sideEffects bool
 }
 
 // startAttempt makes the admitted attempt adm on d the attempt in
@@ -158,7 +170,7 @@ func (r *record) commitHealth(ttft time.Duration) {
 		return
 	}
 	r.reported = true
-	r.curHealth.Commit(r.curAdmission, ttft)
+	r.curHealth.Commit(r.curAdmission, ttft, r.stream)
 }
 
 // routeReason is the X-Switchyard-Route-Reason of an attempt on plan p:
@@ -297,6 +309,11 @@ func (r *record) done() {
 // fallback, when one happened. deadline_ms is the request's deadline once
 // known.
 //
+// hedge (primary or hedge, the attempt that answered, or failed when both
+// failed first) and hedge_delay_ms are logged for a request whose hedge
+// started (DESIGN §14.9); in the attempt chain, which lists attempts as
+// they end, the hedge's attempt is deployment:outcome:hedge.
+//
 // prompt_tokens and completion_tokens are the usage the upstream
 // reported, and cached_tokens and cache_write_tokens the prompt tokens it
 // reported as read from and written to its prompt cache. They are 0 when
@@ -351,6 +368,9 @@ func (r *record) finish() {
 	}
 	if r.fallbackReason != "" {
 		attrs = append(attrs, slog.String("fallback_reason", r.fallbackReason))
+	}
+	if r.hedge.lane != "" {
+		attrs = append(attrs, slog.String("hedge", r.hedge.lane), slog.Float64("hedge_delay_ms", ms(r.hedge.delay)))
 	}
 	if r.alias != "" {
 		attrs = append(attrs, slog.String("alias", r.alias))
@@ -495,10 +515,16 @@ func (r *record) routeAttrs(attrs []slog.Attr) []slog.Attr {
 
 // billedAttempt is an attempt the upstream billed without serving the
 // request: its deployment, its tokens and their cost at its prices.
+// estimated marks tokens that are an input estimate (a hedge race's loser
+// whose upstream reported nothing; see chargeLoser).
 type billedAttempt struct {
-	d      *catalog.Deployment
-	tokens usage.Tokens
-	cost   usage.Money
+	d         *catalog.Deployment
+	tokens    usage.Tokens
+	cost      usage.Money
+	estimated bool
+	// hedge marks a hedge race's canceled loser, charged exactly or
+	// estimated (see record.chargeLoser).
+	hedge bool
 }
 
 // billedCost is the cost of the request's billed attempts (see billed).
@@ -506,6 +532,18 @@ func (r *record) billedCost() usage.Money {
 	var c usage.Money
 	for _, b := range r.billed {
 		c = c.Add(b.cost)
+	}
+	return c
+}
+
+// hedgeOverhead is the hedge race's canceled losers' part of the billed
+// attempts' cost, exact or estimated.
+func (r *record) hedgeOverhead() usage.Money {
+	var c usage.Money
+	for _, b := range r.billed {
+		if b.hedge {
+			c = c.Add(b.cost)
+		}
 	}
 	return c
 }

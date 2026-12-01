@@ -124,6 +124,10 @@ type Effective struct {
 	// defaults applied, chosen as Cache is: the base policy's block,
 	// replaced whole by the governance rule's set.prompt_cache.
 	PromptCache config.PromptCachePolicy
+	// Hedging is the hedging configuration in force (DESIGN §14.9), with
+	// defaults applied, chosen as Cache is: the base policy's block,
+	// replaced whole by the governance rule's set.hedging.
+	Hedging config.HedgingPolicy
 	// Warnings explain header values that were ignored because they would
 	// have loosened the policy. The gateway returns them in the
 	// X-Switchyard-Policy-Warning response header.

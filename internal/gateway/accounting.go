@@ -337,8 +337,13 @@ func (r *record) account() *accounting {
 	a := &accounting{costKnown: true}
 	r.acct = a
 	if e := r.cache.entry; e != nil {
-		// A cache hit costs nothing; its tokens are the cached answer's.
-		if u := cachedUsage(e.Body); u != nil {
+		// A cache hit costs nothing; its tokens are the cached answer's,
+		// or for a coalesced stream the shared stream's.
+		u := cachedUsage(e.Body)
+		if u == nil {
+			u = r.cache.sharedUsage
+		}
+		if u != nil {
 			a.tokens, a.usageKnown = usage.FromUsage(u), true
 		}
 		return a
@@ -382,13 +387,15 @@ func (r *record) costHeader() string {
 
 // settle charges the request's actual cost to the budgets it was admitted
 // against: 0 if no attempt reached an upstream that may have billed it,
-// the exact cost rounded up to micro-USD when known, and the admitted
-// estimate otherwise, as for a request canceled after the upstream
-// received it; plus its overhead (see record.overhead), rounded up to
-// micro-USD: the semantic cache's embedding cost, if a lookup embedded the
-// request's message, and the exact cost of attempts an upstream billed
-// without serving the request. A request that
-// was not admitted (a hit, or a miss refused or failed before admission)
+// the exact cost rounded up to micro-USD when known, the admitted
+// estimate for a request served at unknown prices, and for a request no
+// upstream served but that may have been billed (canceled after the
+// upstream received it, a timeout, a 5xx), the estimate of the attempts
+// that may have been billed (see unservedCharge); plus its
+// overhead (see record.overhead), rounded up to micro-USD: the semantic
+// cache's embedding cost, if a lookup embedded the request's message, the
+// exact cost of attempts an upstream billed without serving the request,
+// and a hedge race's canceled losers. A request that was not admitted (a hit, or a miss refused or failed before admission)
 // is charged its embedding cost alone (see chargeOverhead). It runs even
 // when the client has gone away.
 func (r *record) settle() {
@@ -405,8 +412,11 @@ func (r *record) settle() {
 	case !r.served && r.sentTo == nil:
 	case a.costKnown:
 		actual = a.cost.MicroUSDCeil()
-	default:
+	case r.served:
+		// Served at unknown prices: the admitted estimate.
 		actual = r.adm.Charged()
+	default:
+		actual = r.unservedCharge()
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), settleTimeout)
 	defer cancel()
@@ -419,6 +429,34 @@ func (r *record) settle() {
 		}
 		warnStore(r.ctx, "budget settlement failed; the budgets keep the estimate", err)
 	}
+}
+
+// unservedCharge is what a request no upstream served is charged for its
+// attempts that reached an upstream and may have been billed. Without a
+// hedge race, that is the admitted estimate, as it always was. After one,
+// the admitted charge holds the hedge's reservation too, so it is not
+// used as is: an attempt other than the hedge that may have been billed is
+// charged the larger of the charge before the hedge and the largest such
+// attempt's estimate (a fallback after the race may cost more than the
+// primary), and the hedge's reservation is added only when the hedge
+// itself failed after reaching its upstream. A hedge that never reached
+// its upstream is free, and one canceled as a race's loser is charged as
+// overhead instead (see chargeLoser), never twice.
+func (r *record) unservedCharge() int64 {
+	if r.hedge.lane == "" {
+		if r.sentPlain {
+			return r.adm.Charged()
+		}
+		return 0
+	}
+	var c int64
+	if r.sentPlain {
+		c = max(r.adm.Charged()-r.hedge.reserved, r.sentPlainEst)
+	}
+	if r.hedge.billable {
+		c += r.hedge.reserved
+	}
+	return c
 }
 
 // chargeOverhead charges amount, the embedding cost of a request that was
@@ -465,10 +503,14 @@ func (r *record) recordUsage(latency time.Duration) {
 		baseline = r.baselineCost(a.tokens)
 		r.g.metrics.savingsCache.Add(baseline.Float64())
 	}
-	// Billed attempts cost their own deployments, though another served.
+	// Billed attempts cost their own deployments, though another served;
+	// a hedge race's loser costs its estimate, and its tokens, estimated,
+	// are not counted.
 	for _, b := range r.billed {
 		r.g.metrics.cost.WithLabelValues(b.d.Provider, b.d.Model.ID).Add(b.cost.Float64())
-		addTokens(r.g.metrics.tokens, b.d, b.tokens)
+		if !b.estimated {
+			addTokens(r.g.metrics.tokens, b.d, b.tokens)
+		}
 	}
 	if d != nil && a.costKnown {
 		m := r.g.metrics
@@ -526,6 +568,9 @@ func (r *record) recordUsage(latency time.Duration) {
 		ConfigVersion:  r.g.configVersion,
 		Profile:        r.profile,
 		RoutingMode:    r.routingMode,
+	}
+	if r.hedge.lane != "" {
+		ev.Hedge, ev.HedgeDelayMS, ev.HedgeOverheadCost = r.hedge.lane, ms(r.hedge.delay), r.hedgeOverhead()
 	}
 	if shadow != nil {
 		ev.ShadowDeployment, ev.ShadowCost, ev.ShadowCostKnown = shadow.ID, shadowCost, shadowKnown

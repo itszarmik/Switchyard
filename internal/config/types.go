@@ -687,6 +687,56 @@ type Policy struct {
 	// providers' prompt caches (DESIGN §11.4): cache-aware routing and
 	// automatic Anthropic cache breakpoints.
 	PromptCache PromptCachePolicy `yaml:"prompt_cache"`
+	// Hedging configures hedged requests for this policy's chat, legacy
+	// completion and Responses requests (DESIGN §14.9): when the first
+	// attempt is slower than usual to its first token, a second attempt
+	// starts on the next deployment of the plan, the first to answer
+	// serves, and the other is canceled. A request with a hosted or
+	// server-side tool (any tool but a function tool) is never hedged.
+	// Off unless enabled.
+	Hedging HedgingPolicy `yaml:"hedging"`
+}
+
+// HedgeDelayAuto is the hedging.delay that follows the primary
+// deployment's measured p95 time to first token.
+const HedgeDelayAuto = "auto"
+
+// HedgingPolicy configures hedged requests (DESIGN §14.9). A hedge is
+// one more attempt, at most one per request, on the next deployment of
+// the request's plan that can take it, preferring another provider. The
+// race between the two attempts ends at the commit point (a stream's first
+// event, or a whole non-streaming response): the first to reach it
+// serves and the other is canceled, its estimated input charged as
+// overhead.
+type HedgingPolicy struct {
+	// Enabled turns hedging on. Default false.
+	Enabled bool `yaml:"enabled"`
+	// Delay is auto or a duration: how long the first attempt may go
+	// without reaching its commit point before the hedge starts. auto is
+	// the primary deployment's p95 time to first token, measured on this
+	// replica over its last 256 answers (streams and non-streaming
+	// answers apart). Until 20 are measured, the catalog's latency_hint
+	// stands in: ttft_ms for a stream, and ttft_ms plus the expected
+	// output at tokens_per_sec for a non-streaming request, whose commit
+	// point is the whole answer; without it, the request is not hedged.
+	// A fixed delay at or above routing.request_timeout, or above every
+	// provider's first_token timeout, is warned about. Default auto.
+	Delay string `yaml:"delay"`
+	// MinDelay is the shortest delay auto may give, so that a deployment
+	// whose answers are all fast is not hedged on noise. 0s sets no floor.
+	// Default 50ms.
+	MinDelay *Duration `yaml:"min_delay"`
+	// MaxExtraCostRatio caps the hedge's estimated cost at this multiple
+	// of the primary's; a pricier hedge candidate is not used. Greater
+	// than 0 (set enabled: false to turn hedging off), at most 100.
+	// Default 1.0.
+	MaxExtraCostRatio float64 `yaml:"max_extra_cost_ratio"`
+	// BudgetRatio caps the hedges started from a deployment at this
+	// fraction of its requests over a sliding 10s window (at least one
+	// per window), like the retry budget, so that a slow provider never
+	// doubles the traffic. In (0, 1] (set enabled: false to turn hedging
+	// off). Default 0.05.
+	BudgetRatio float64 `yaml:"budget_ratio"`
 }
 
 // Prompt-cache breakpoint modes and TTLs (PromptCachePolicy).
@@ -895,6 +945,9 @@ type PolicyOverride struct {
 	// PromptCache, when set, replaces the policy's whole prompt_cache
 	// block (with the same defaults). Only governance rules may set it.
 	PromptCache *PromptCachePolicy `yaml:"prompt_cache"`
+	// Hedging, when set, replaces the policy's whole hedging block (with
+	// the same defaults). Only governance rules may set it.
+	Hedging *HedgingPolicy `yaml:"hedging"`
 }
 
 // QualityOverride is a measured quality prior for one model and category.

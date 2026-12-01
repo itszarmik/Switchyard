@@ -14,6 +14,7 @@ func TestIsCacheHit(t *testing.T) {
 	}{
 		{CacheStatusExact, true},
 		{CacheStatusSemantic, true},
+		{CacheStatusCoalesced, true},
 		{CacheStatusMiss, false},
 		{"", false},
 		{"hit", false},

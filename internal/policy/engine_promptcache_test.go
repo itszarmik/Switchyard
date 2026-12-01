@@ -12,6 +12,9 @@ import (
 // defaultPromptCache is a prompt_cache block with every default.
 var defaultPromptCache = config.PromptCachePolicyWithDefaults(config.PromptCachePolicy{})
 
+// defaultHedging is a hedging block with every default.
+var defaultHedging = config.HedgingPolicyWithDefaults(config.HedgingPolicy{})
+
 // TestResolvePromptCache checks that the effective prompt_cache block is
 // the base policy's, with defaults, replaced whole by a governance rule's
 // set.prompt_cache, and that a configuration built by hand gets the

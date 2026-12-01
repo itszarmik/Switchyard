@@ -176,6 +176,7 @@ func (t *Tracker) newDeployment(id, provider string) *Deployment {
 		id: id, provider: provider, t: t,
 		window: newWindow(t.config().Window),
 		budget: newWindow(BudgetWindow),
+		hedges: newWindow(BudgetWindow),
 	}
 	d.healthy.Store(true)
 	return d
@@ -358,7 +359,12 @@ type Deployment struct {
 	window    window // breaker: requests and failures
 	cooldown  time.Time
 	budget    window // retry budget: requests and retries
+	hedges    window // hedge budget: hedges started from the deployment
 	ttft, tps ewma
+	// streamTTFT and responseTTFT keep the recent times to first token of
+	// streams and of non-streaming answers, for their p95 (the hedge
+	// delay).
+	streamTTFT, responseTTFT sketch
 }
 
 // advance moves an open breaker whose time is up to half-open. The caller
@@ -460,9 +466,11 @@ type Result struct {
 	// RetryAfter is the upstream's Retry-After of a 429, if any.
 	RetryAfter time.Duration
 	// TTFT and TokensPerSec measure a successful attempt; zero values are
-	// unknown and not recorded.
+	// unknown and not recorded. Stream says whether TTFT is a stream's
+	// first event or a non-streaming answer's headers.
 	TTFT         time.Duration
 	TokensPerSec float64
+	Stream       bool
 }
 
 // Done records the result of an admitted attempt. It is called once per
@@ -484,7 +492,7 @@ func (d *Deployment) Done(a Admission, r Result) {
 	kind := r.Kind
 	switch {
 	case kind == "":
-		d.recordLatency(r.TTFT, r.TokensPerSec)
+		d.recordLatency(r.TTFT, r.TokensPerSec, r.Stream)
 		d.window.add(now, 1, 0)
 		d.consecutive = 0
 		if halfOpenProbe {
@@ -593,14 +601,15 @@ func budgetAllowed(cfg Config, reqs float64) float64 {
 // has answered (a stream's first event, or a whole non-streaming
 // response), instead of Done. A half-open probe of the current episode
 // closes the breaker and frees its slot at once, as a successful Done
-// would; any other attempt only adds its time to first token. The
-// attempt's outcome is recorded later with Finish, once it is known.
-func (d *Deployment) Commit(a Admission, ttft time.Duration) {
+// would; any other attempt only adds its time to first token, a stream's
+// (stream) or a non-streaming answer's. The attempt's outcome is recorded
+// later with Finish, once it is known.
+func (d *Deployment) Commit(a Admission, ttft time.Duration, stream bool) {
 	now := d.t.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
-	d.recordLatency(ttft, 0)
+	d.recordLatency(ttft, 0, stream)
 	if a.probe && d.state == StateHalfOpen && a.episode == d.episode {
 		d.consecutive = 0
 		d.window.reset()
@@ -624,7 +633,7 @@ func (d *Deployment) Finish(r Result) {
 	d.advance(now)
 	switch {
 	case r.Kind == "":
-		d.recordLatency(0, r.TokensPerSec)
+		d.recordLatency(0, r.TokensPerSec, r.Stream)
 		d.window.add(now, 1, 0)
 		d.consecutive = 0
 	case r.Kind.CountsTowardBreaker():
@@ -636,11 +645,16 @@ func (d *Deployment) Finish(r Result) {
 	}
 }
 
-// recordLatency adds the measurements of a successful attempt. The caller
-// holds d.mu.
-func (d *Deployment) recordLatency(ttft time.Duration, tokensPerSec float64) {
+// recordLatency adds the measurements of a successful attempt, a stream
+// or not. The caller holds d.mu.
+func (d *Deployment) recordLatency(ttft time.Duration, tokensPerSec float64, stream bool) {
 	if ttft > 0 {
 		d.ttft.add(float64(ttft))
+		if stream {
+			d.streamTTFT.add(int64(ttft))
+		} else {
+			d.responseTTFT.add(int64(ttft))
+		}
 	}
 	if tokensPerSec > 0 && !math.IsInf(tokensPerSec, 0) {
 		d.tps.add(tokensPerSec)
@@ -781,6 +795,7 @@ type DeploymentSnapshot struct {
 	// window.
 	Recent      RecentSnapshot  `json:"recent"`
 	RetryBudget BudgetSnapshot  `json:"retry_budget"`
+	Hedges      HedgeSnapshot   `json:"hedges"`
 	Latency     LatencySnapshot `json:"latency"`
 }
 
@@ -810,14 +825,18 @@ type BudgetSnapshot struct {
 
 // LatencySnapshot holds the latency statistics. TTFTMs and TokensPerSec
 // are the current estimates (the hint until there are 20 samples); the
-// EWMA fields are the measurements alone.
+// EWMA fields are the measurements alone. The p95 fields are the p95 time
+// to first token over the last 256 streams and non-streaming answers, the
+// delay of hedging.delay auto, once there are 20 of them; 0 before.
 type LatencySnapshot struct {
-	TTFTMs           float64 `json:"ttft_ms"`
-	TTFTEWMAMs       float64 `json:"ttft_ewma_ms"`
-	TTFTSamples      int64   `json:"ttft_samples"`
-	TokensPerSec     float64 `json:"tokens_per_sec"`
-	TokensPerSecEWMA float64 `json:"tokens_per_sec_ewma"`
-	TPSSamples       int64   `json:"tokens_per_sec_samples"`
+	TTFTMs            float64 `json:"ttft_ms"`
+	TTFTEWMAMs        float64 `json:"ttft_ewma_ms"`
+	TTFTSamples       int64   `json:"ttft_samples"`
+	TokensPerSec      float64 `json:"tokens_per_sec"`
+	TokensPerSecEWMA  float64 `json:"tokens_per_sec_ewma"`
+	TPSSamples        int64   `json:"tokens_per_sec_samples"`
+	StreamTTFTP95Ms   float64 `json:"stream_ttft_p95_ms"`
+	ResponseTTFTP95Ms float64 `json:"response_ttft_p95_ms"`
 }
 
 // Snapshot returns the state of every provider and deployment, sorted by
@@ -872,6 +891,7 @@ func (d *Deployment) snapshot(now time.Time, cfg Config) (string, DeploymentSnap
 	d.advance(now)
 	reqs, fails := d.window.sum(now)
 	breqs, retries := d.budget.sum(now)
+	hedges, _ := d.hedges.sum(now)
 	s := DeploymentSnapshot{
 		ID: d.id,
 		Breaker: BreakerSnapshot{
@@ -890,6 +910,13 @@ func (d *Deployment) snapshot(now time.Time, cfg Config) (string, DeploymentSnap
 			TokensPerSecEWMA: d.tps.value,
 			TPSSamples:       d.tps.n,
 		},
+		Hedges: HedgeSnapshot{WindowSeconds: BudgetWindow.Seconds(), Started: round(hedges)},
+	}
+	if d.streamTTFT.n >= minLatencySamples {
+		s.Latency.StreamTTFTP95Ms = float64(d.streamTTFT.quantile95()) / float64(time.Millisecond)
+	}
+	if d.responseTTFT.n >= minLatencySamples {
+		s.Latency.ResponseTTFTP95Ms = float64(d.responseTTFT.quantile95()) / float64(time.Millisecond)
 	}
 	if d.state == StateOpen {
 		t := d.openUntil

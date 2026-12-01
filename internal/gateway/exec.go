@@ -48,12 +48,101 @@ type attempt struct {
 	usage     *schema.Usage
 }
 
-// tryFunc makes one attempt of a request on plan entry e and, when the
-// upstream answers with something the client gets, answers the client.
-// It sets the provider-specific fields of info (Provider, DroppedParams,
-// Shim, UpstreamRequestID) before answering; the executor has set the
-// others.
-type tryFunc func(ctx context.Context, e *planEntry, info *Info) attempt
+// staged is one attempt prepared for a plan entry: what its response
+// headers say, and how its upstream call is made. Preparing it touches
+// neither the record nor the exchange, so that the hedge race can prepare
+// two attempts and run their calls at once (see race); apply makes it the
+// request's attempt.
+type staged struct {
+	// provider, shim and dropped are the attempt's provider, shim and
+	// dropped parameters, for the response headers.
+	provider, shim string
+	dropped        []string
+	// chat is set when the attempt sends a chat request, shadowReq, which
+	// may be compared with a shadow answer, made from shadowOrig, the
+	// request as the client sent it (see shadowState); native marks an
+	// answer that is not a chat answer, which is not compared.
+	chat                  bool
+	shadowReq, shadowOrig *schema.ChatRequest
+	native                bool
+	// open starts a stream, returning once its first event has arrived,
+	// with wantUsage set when the client asked for usage; call makes a
+	// non-streaming request. Exactly one is set, unless chatAdapter is:
+	// then the attempt is a chat request, preq, to that adapter, made
+	// without a closure on the hot path (see opener and caller).
+	open        opener
+	wantUsage   bool
+	call        func(ctx context.Context) (*providers.Response, error)
+	chatAdapter providers.Adapter
+	preq        *providers.Request
+	stream      bool
+	// conv translates the answer for the client, or is nil.
+	conv converter
+}
+
+// stageFunc prepares the attempt of a request on plan entry e.
+type stageFunc func(e *planEntry) staged
+
+// apply makes s the request's attempt: its headers in info, and what the
+// record keeps of it.
+func (s *staged) apply(rec *record, info *Info) {
+	s.applyInfo(info)
+	rec.dropped = s.dropped
+	if s.chat {
+		rec.shadow.req, rec.shadow.orig = s.shadowReq, s.shadowOrig
+	}
+	rec.shadow.native = s.native
+}
+
+// applyInfo sets the attempt's headers in info.
+func (s *staged) applyInfo(info *Info) {
+	info.Provider, info.Shim, info.DroppedParams = s.provider, s.shim, s.dropped
+}
+
+// try makes one attempt of a request on plan entry e, as the sequential
+// executor makes it, and, when the upstream answers with something the
+// client gets, answers the client: the attempt is prepared by stage and
+// applied (the provider-specific fields of info: Provider, DroppedParams,
+// Shim; UpstreamRequestID once known), then made. The executor has set
+// the other fields of info.
+func (g *snapshot) try(ctx context.Context, ex Exchange, rec *record, stage stageFunc, e *planEntry, info *Info) attempt {
+	s := stage(e)
+	s.apply(rec, info)
+	if s.isStream() {
+		return g.streamAttempt(ctx, ex, rec, info, s.wantUsage, s.conv, s.opener())
+	}
+	start := time.Now()
+	resp, err := s.do(ctx)
+	return g.responseAttempt(ex, rec, start, resp, err, info, s.conv)
+}
+
+// isStream reports whether the attempt opens a stream.
+func (s *staged) isStream() bool { return s.open != nil || (s.chatAdapter != nil && s.stream) }
+
+// opener returns the attempt's stream opener.
+func (s *staged) opener() opener {
+	if s.open != nil {
+		return s.open
+	}
+	adapter, preq := s.chatAdapter, s.preq
+	return func(ctx context.Context) (providers.Stream, error) { return adapter.ChatStream(ctx, preq) }
+}
+
+// openStream opens the attempt's stream.
+func (s *staged) openStream(ctx context.Context) (providers.Stream, error) {
+	if s.open != nil {
+		return s.open(ctx)
+	}
+	return s.chatAdapter.ChatStream(ctx, s.preq)
+}
+
+// do makes the attempt's non-streaming request.
+func (s *staged) do(ctx context.Context) (*providers.Response, error) {
+	if s.call != nil {
+		return s.call(ctx)
+	}
+	return s.chatAdapter.Chat(ctx, s.preq)
+}
 
 // requestTimeout returns the request's deadline: routing.request_timeout,
 // lowered by the client's X-Switchyard-Timeout-Ms header if it is shorter.
@@ -114,90 +203,73 @@ func (g *snapshot) withDeadline(ctx context.Context, ex Exchange, rec *record) (
 // deployment the budgets have no room for is passed over.
 //
 // The plan is rec.plan, and the response headers start from rec.info.
-func (g *snapshot) execute(ctx context.Context, ex Exchange, rec *record, try tryFunc) {
+//
+// When the request's policy enables hedging, its first attempt may race a
+// hedge on another entry of the plan (see race); the entries the race
+// used are not tried again, and the plan carries on after it as it would
+// after a failure.
+func (g *snapshot) execute(ctx context.Context, ex Exchange, rec *record, stage stageFunc) {
 	if !g.admitBudget(ctx, ex, rec) {
 		return
 	}
 	p, info := &rec.plan, &rec.info
-	var (
-		last      *planEntry // the deployment of the last failure
-		lastErr   error
-		best      failure
-		bestRank  = math.MinInt
-		failures  int
-		limited   int // rate-limited failures
-		lastLimit failure
-		skipped   []catalog.Exclusion
-	)
+	st := execState{bestRank: math.MinInt, hedged: -1}
 	retries := g.routing.Fallback.RetriesPerDeployment
 	for i := range p.entries {
+		if i == st.hedged {
+			continue
+		}
 		e := &p.entries[i]
 		for n := 0; n <= retries; n++ {
 			retry := n > 0
 			if retry {
-				wait, ok := g.retryWait(ctx, lastErr, n-1)
+				wait, ok := g.retryWait(ctx, st.lastErr, n-1)
 				if !ok || !e.health.CanRetry() || !g.sleep(ctx, rec, wait) || !e.health.TryRetry() {
 					break
 				}
-				g.metrics.retries.WithLabelValues(e.d.ID, providers.Outcome(lastErr)).Inc()
+				g.metrics.retries.WithLabelValues(e.d.ID, providers.Outcome(st.lastErr)).Inc()
 			}
 			if ctx.Err() != nil {
 				g.answerFailure(ctx, ex, rec, failureState{})
 				return
 			}
 			if reason := g.chargeFallback(ctx, rec, e); reason != "" {
-				skipped = append(skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
+				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
 				break
 			}
 			if !e.prov.Acquire() {
-				skipped = append(skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: "provider at max_concurrency " + strconv.Itoa(e.prov.Max())})
+				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: "provider at max_concurrency " + strconv.Itoa(e.prov.Max())})
 				break
 			}
 			adm, reason := e.health.Admit(retry)
 			if reason != "" {
 				e.prov.Release()
-				skipped = append(skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
+				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
 				break
 			}
-			if last != nil && last != e {
-				kind := providers.Outcome(lastErr)
-				g.metrics.fallbacks.WithLabelValues(last.d.ID, e.d.ID, kind).Inc()
-				if rec.fallbackReason == "" {
-					rec.fallbackReason = kind
+			g.beginAttempt(rec, e, &st)
+
+			var a attempt
+			if h, ok := g.hedging(rec, i); ok {
+				var raced, done bool
+				a, raced, done = g.race(ctx, ex, rec, stage, h, adm, &st)
+				if done {
+					return
+				}
+				if raced {
+					break
+				}
+			} else {
+				retryReason := ""
+				if retry {
+					retryReason = providers.Outcome(st.lastErr)
+				}
+				a = g.runAttempt(ctx, ex, rec, stage, e, adm, info, retryReason)
+				if a.committed || a.kind == "" {
+					return
 				}
 			}
-			rec.attempts++
-			info.Attempts = rec.attempts
-			// A cross-model fallback is served by another model.
-			info.Model = e.d.Model.ID
-			info.RouteReason = rec.routeReason(p)
-			rec.deployment = e.d
-
-			retryReason := ""
-			if retry {
-				retryReason = providers.Outcome(lastErr)
-			}
-			a := g.runAttempt(ctx, rec, e, adm, info, try, retryReason)
-			if a.committed || a.kind == "" {
-				return
-			}
-
-			last, lastErr = e, a.err
-			failures++
-			f := failure{err: a.err, info: *info}
-			if r := failureRank(a.kind); r >= bestRank {
-				best, bestRank = f, r
-			}
-			if a.kind == providers.KindRateLimited {
-				limited++
-				lastLimit = f
-			}
-			if a.kind == providers.KindAuth {
-				reqctx.Logger(ctx).ErrorContext(ctx, "upstream rejected the provider credential",
-					"provider", e.d.Provider, "deployment", e.d.ID, "error", upstreamMessage(a.err))
-			}
-			if !a.kind.FallsBack() {
-				rec.respondError(ex, *info, upstreamError(a.err))
+			if !g.attemptFailed(ctx, ex, rec, e, a, *info, &st) {
 				return
 			}
 			if !providers.Retryable(a.err, rec.stream) {
@@ -205,10 +277,96 @@ func (g *snapshot) execute(ctx context.Context, ex Exchange, rec *record, try tr
 			}
 		}
 	}
-	g.answerFailure(ctx, ex, rec, failureState{
-		failures: failures, best: best, allLimited: failures > 0 && limited == failures,
-		lastLimit: lastLimit, skipped: skipped,
-	})
+	g.answerFailure(ctx, ex, rec, st.failureState())
+}
+
+// execState is what the executor knows of a request's failed attempts.
+type execState struct {
+	last      *planEntry // the deployment of the last failure
+	lastErr   error
+	best      failure
+	bestRank  int
+	failures  int
+	limited   int // rate-limited failures
+	lastLimit failure
+	skipped   []catalog.Exclusion
+	// hedged is the plan index of the entry a hedge race used besides the
+	// first attempt's, or -1.
+	hedged int
+}
+
+// failureState is the answer state of st once no attempt answered.
+func (st *execState) failureState() failureState {
+	return failureState{
+		failures: st.failures, best: st.best, allLimited: st.failures > 0 && st.limited == st.failures,
+		lastLimit: st.lastLimit, skipped: st.skipped,
+	}
+}
+
+// beginAttempt counts an admitted attempt on e and sets the response
+// headers it is made with: the attempt count, the model (a cross-model
+// fallback is served by another model) and the route reason, after a
+// fallback when the last failure was another deployment's.
+func (g *snapshot) beginAttempt(rec *record, e *planEntry, st *execState) {
+	if st.last != nil && st.last != e {
+		kind := providers.Outcome(st.lastErr)
+		g.metrics.fallbacks.WithLabelValues(st.last.d.ID, e.d.ID, kind).Inc()
+		if rec.fallbackReason == "" {
+			rec.fallbackReason = kind
+		}
+	}
+	rec.attempts++
+	info := &rec.info
+	info.Attempts = rec.attempts
+	info.Model = e.d.Model.ID
+	info.RouteReason = rec.routeReason(&rec.plan)
+	rec.deployment = e.d
+}
+
+// hedging returns how the request's attempt on plan entry i races a
+// hedge, when it is the request's first attempt and its policy enables
+// hedging (see planHedge). It is false at once otherwise, so a request
+// without hedging takes the sequential path unchanged.
+func (g *snapshot) hedging(rec *record, i int) (hedgePlan, bool) {
+	if rec.attempts != 1 || rec.route == nil || !rec.route.eff.Hedging.Enabled {
+		return hedgePlan{}, false
+	}
+	return g.planHedge(rec, i)
+}
+
+// attemptFailed records attempt a on e, which failed before answering the
+// client, with info the headers it would be answered with (see
+// recordFailure). A failure that does not fall back is answered at once,
+// and attemptFailed returns false; otherwise the plan carries on.
+func (g *snapshot) attemptFailed(ctx context.Context, ex Exchange, rec *record, e *planEntry, a attempt, info Info, st *execState) bool {
+	g.recordFailure(ctx, rec, e, a, st)
+	if !a.kind.FallsBack() {
+		rec.respondError(ex, info, upstreamError(a.err))
+		return false
+	}
+	return true
+}
+
+// recordFailure adds attempt a on e, which failed before answering the
+// client, to st, with the request's headers as they are now, for the
+// answer when every attempt fails (see answerFailure). A provider that
+// rejected its credential is logged.
+func (g *snapshot) recordFailure(ctx context.Context, rec *record, e *planEntry, a attempt, st *execState) {
+	info := rec.info
+	st.last, st.lastErr = e, a.err
+	st.failures++
+	f := failure{err: a.err, info: info}
+	if r := failureRank(a.kind); r >= st.bestRank {
+		st.best, st.bestRank = f, r
+	}
+	if a.kind == providers.KindRateLimited {
+		st.limited++
+		st.lastLimit = f
+	}
+	if a.kind == providers.KindAuth {
+		reqctx.Logger(ctx).ErrorContext(ctx, "upstream rejected the provider credential",
+			"provider", e.d.Provider, "deployment", e.d.ID, "error", upstreamMessage(a.err))
+	}
 }
 
 // failure is a failed attempt: its error, and the response headers it
@@ -343,8 +501,8 @@ func (g *snapshot) sleep(ctx context.Context, rec *record, d time.Duration) bool
 	}
 }
 
-// runAttempt makes one admitted attempt on e, which holds a concurrency
-// slot of its provider, and records it. If try panics, the slot is
+// runAttempt makes one admitted attempt on e (see try), which holds a
+// concurrency slot of its provider, and records it. If the attempt panics, the slot is
 // released and the admission ended, as neutral for the breaker, before the
 // panic goes on: neither may leak.
 //
@@ -357,7 +515,7 @@ func (g *snapshot) sleep(ctx context.Context, rec *record, d time.Duration) bool
 // The attempt is traced as a tracing.SpanUpstreamAttempt span (see
 // endAttemptSpan), the parent of the adapter's HTTP call; retryReason is
 // the failure kind a retry follows, or "" for a first attempt.
-func (g *snapshot) runAttempt(ctx context.Context, rec *record, e *planEntry, adm health.Admission, info *Info, try tryFunc, retryReason string) attempt {
+func (g *snapshot) runAttempt(ctx context.Context, ex Exchange, rec *record, stage stageFunc, e *planEntry, adm health.Admission, info *Info, retryReason string) attempt {
 	rec.startAttempt(e.health, adm)
 	ctx, span := tracing.Start(ctx, tracing.SpanUpstreamAttempt)
 	ended := false
@@ -370,14 +528,15 @@ func (g *snapshot) runAttempt(ctx context.Context, rec *record, e *planEntry, ad
 	}()
 	var sent atomic.Bool
 	start := time.Now()
-	a := try(sentTrace(ctx, &sent), e, info)
+	a := g.try(sentTrace(ctx, &sent), ex, rec, stage, e, info)
 	dur := time.Since(start)
 	ended = true
 	e.prov.Release()
-	if !rec.served && sent.Load() {
-		rec.noteBilled(e.d, a)
+	if !rec.served && sent.Load() && rec.noteBilled(e.d, a) {
+		rec.sentPlain = true
+		rec.sentPlainEst = max(rec.sentPlainEst, g.estimate(rec, e.d))
 	}
-	g.recordAttempt(ctx, rec, e, a, dur)
+	g.recordAttempt(ctx, rec, e, a, dur, "")
 	endAttemptSpan(span, rec.attempts, e.d, a, retryReason)
 	return a
 }
@@ -434,20 +593,22 @@ func sentTrace(ctx context.Context, sent *atomic.Bool) context.Context {
 // prices, is charged exactly, whether or not a later attempt serves the
 // request (see record.billed). Any other billed or billable failure makes
 // d the deployment a request no upstream served is charged its estimate
-// at (sentTo).
-func (r *record) noteBilled(d *catalog.Deployment, a attempt) {
+// at (sentTo); noteBilled then reports true.
+func (r *record) noteBilled(d *catalog.Deployment, a attempt) bool {
 	var pe *providers.Error
 	isErr := errors.As(a.err, &pe)
 	if u := providers.BilledUsage(a.err); u != nil {
 		t := usage.FromUsage(u)
 		if c, ok := usage.CostFor(d.Model.Type, t, d.Prices); ok {
 			r.billed = append(r.billed, billedAttempt{d: d, tokens: t, cost: c})
-			return
+			return false
 		}
 	}
 	if billable(a.kind) || (isErr && pe.Billed) {
 		r.sentTo = d
+		return true
 	}
+	return false
 }
 
 // billable reports whether an attempt that reached the upstream and ended
@@ -484,7 +645,10 @@ func billable(k providers.Kind) bool {
 // commit point, the provider's total timeout, which is the request's own
 // budget running out. A client that went away or stopped reading
 // (server.write_timeout) is canceled already.
-func (g *snapshot) recordAttempt(ctx context.Context, rec *record, e *planEntry, a attempt, dur time.Duration) {
+//
+// mark, when set, is appended to the attempt's outcome in the attempt
+// chain (the hedge's ":hedge").
+func (g *snapshot) recordAttempt(ctx context.Context, rec *record, e *planEntry, a attempt, dur time.Duration, mark string) {
 	healthKind := a.kind
 	switch {
 	case ctx.Err() != nil && (a.kind == providers.KindTimeout || a.kind == providers.KindTransport):
@@ -492,7 +656,7 @@ func (g *snapshot) recordAttempt(ctx context.Context, rec *record, e *planEntry,
 	case rec.reported && a.kind == providers.KindTimeout && isTotalTimeout(a.err):
 		healthKind = providers.KindCanceled
 	}
-	res := health.Result{Kind: healthKind}
+	res := health.Result{Kind: healthKind, Stream: rec.stream}
 	if a.kind == providers.KindRateLimited {
 		var pe *providers.Error
 		if errors.As(a.err, &pe) {
@@ -519,7 +683,7 @@ func (g *snapshot) recordAttempt(ctx context.Context, rec *record, e *planEntry,
 	if a.kind == "" && a.ttft > 0 {
 		m.upstreamTTFT.WithLabelValues(d.Provider, d.Model.ID).Observe(a.ttft.Seconds())
 	}
-	rec.addChain(d.ID, outcome)
+	rec.addChain(d.ID, outcome+mark)
 }
 
 // isTotalTimeout reports whether err is a provider's total timeout.
@@ -607,23 +771,38 @@ func (g *snapshot) streamAttempt(ctx context.Context, ex Exchange, rec *record, 
 	wait := time.Since(start)
 	if err != nil {
 		rec.upstreamWait += wait
-		rec.upstreamFailed(err)
-		info.UpstreamRequestID = rec.upstreamRequestID
-		kind := outcome(err)
-		if !rec.committed {
-			return attempt{kind: kind, err: err}
-		}
-		// Keep-alives committed the response: no fallback is possible.
-		if kind == providers.KindCanceled {
-			rec.errorCode = codeClientGone
-		} else {
-			rec.errorCode = codeUpstreamError
-			wstart := time.Now()
-			sendStreamError(ex, conv, err)
-			rec.wroteClient(wstart)
-		}
-		return attempt{kind: kind, err: err, committed: true}
+		return streamFailed(ex, rec, info, conv, err)
 	}
+	return deliverStream(ex, rec, info, wantUsage, conv, s, wait)
+}
+
+// streamFailed returns the attempt of a stream that failed with err before
+// its first event. Unless keep-alives committed the response, it is a
+// failure for the executor to retry or fall back; once they have, no
+// fallback is possible and the stream ends with an error event.
+func streamFailed(ex Exchange, rec *record, info *Info, conv converter, err error) attempt {
+	rec.upstreamFailed(err)
+	info.UpstreamRequestID = rec.upstreamRequestID
+	kind := outcome(err)
+	if !rec.committed {
+		return attempt{kind: kind, err: err}
+	}
+	// Keep-alives committed the response: no fallback is possible.
+	if kind == providers.KindCanceled {
+		rec.errorCode = codeClientGone
+	} else {
+		rec.errorCode = codeUpstreamError
+		wstart := time.Now()
+		sendStreamError(ex, conv, err)
+		rec.wroteClient(wstart)
+	}
+	return attempt{kind: kind, err: err, committed: true}
+}
+
+// deliverStream forwards stream s, whose first event arrived after wait,
+// to the client: its commit point (see recordAttempt), then pump. It closes
+// s.
+func deliverStream(ex Exchange, rec *record, info *Info, wantUsage bool, conv converter, s providers.Stream, wait time.Duration) attempt {
 	defer func() { _ = s.Close() }()
 	// The commit point: the upstream has answered.
 	rec.commitHealth(s.TTFT())

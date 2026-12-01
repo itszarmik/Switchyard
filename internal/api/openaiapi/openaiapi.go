@@ -46,6 +46,7 @@ const (
 	headerProfile           = "X-Switchyard-Profile"
 	headerPolicyWarning     = "X-Switchyard-Policy-Warning"
 	headerShadowModel       = "X-Switchyard-Shadow-Model"
+	headerHedge             = "X-Switchyard-Hedge"
 	headerCache             = gateway.HeaderCache
 )
 
@@ -330,8 +331,8 @@ func setInfo(h http.Header, info gateway.Info) {
 	if info.UpstreamRequestID != "" {
 		h.Set(headerUpstreamRequestID, info.UpstreamRequestID)
 	}
-	// A cache hit says it made no attempt.
-	if info.Attempts > 0 || info.Cache == cache.StatusExact || info.Cache == cache.StatusSemantic {
+	// A cache hit, or a coalesced stream, says it made no attempt.
+	if info.Attempts > 0 || info.Cache == cache.StatusExact || info.Cache == cache.StatusSemantic || info.Cache == cache.StatusCoalesced {
 		h.Set(headerAttempts, strconv.Itoa(info.Attempts))
 	}
 	if info.RouteReason != "" {
@@ -351,6 +352,9 @@ func setInfo(h http.Header, info gateway.Info) {
 	}
 	if info.Cache != "" {
 		h.Set(headerCache, info.Cache)
+	}
+	if info.Hedge != "" {
+		h.Set(headerHedge, info.Hedge)
 	}
 }
 

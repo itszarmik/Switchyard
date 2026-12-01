@@ -484,10 +484,13 @@ type Info struct {
 	// successful non-streaming response whose usage and prices are known,
 	// and "0" on a non-streaming cache hit.
 	CostUSD string
-	// Cache is the request's cache status, miss, exact or semantic, for a
-	// chat request the cache layer saw, or "". A hit (exact or semantic)
-	// made no upstream attempt.
+	// Cache is the request's cache status, miss, exact, semantic or
+	// coalesced, for a chat request the cache layer saw, or "". A hit
+	// (exact or semantic) and a coalesced stream made no upstream attempt.
 	Cache string
+	// Hedge is primary or hedge on a request whose hedge started (DESIGN
+	// §14.9): the attempt that answered; "" otherwise.
+	Hedge string
 }
 
 // StreamLimiter caps concurrent streams per key; *ratelimit.Enforcer

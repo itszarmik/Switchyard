@@ -4,6 +4,87 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
+## Unreleased
+
+Cuts tail latency: hedged requests, and streaming requests coalesced like
+non-streaming ones.
+
+### Hedged requests (P15)
+
+- New per-policy block `hedging` (`enabled`, `delay`: `auto` or a
+  duration, `min_delay`, `max_extra_cost_ratio`, `budget_ratio`), off by
+  default; a governance rule's `set.hedging` replaces it (quality rules
+  may not set it). Validated, documented in docs/configuration.md, and
+  shown commented in the example config. Hedging enabled with
+  `routing.fallback.max_deployments: 1` is warned about.
+- A request's first attempt (chat, legacy completions, Responses) races a
+  hedge on the next plan entry, preferring another provider, once it has
+  not reached its commit point after the delay: the first to answer
+  serves, the other is canceled, its slot and breaker admission released
+  as neutral. `delay: auto` is the primary deployment's p95 time to first
+  token over its last 256 answers (streams and non-streaming answers
+  apart), the catalog hint until 20 are measured. Gates: `budget_ratio`
+  per deployment, the cost ratio, the candidate's breaker and
+  `max_concurrency`, and the request's budgets, which reserve the hedge's
+  estimate on top of the primary's. Keep-alives end the race (a hedge is
+  not started when a keep-alive is due before its delay).
+- Accounting: a canceled loser that reached its upstream is charged its
+  estimated input as overhead. Migration 0006 adds `hedge`,
+  `hedge_delay_ms` and `hedge_overhead_cost_usd` to `usage_events`.
+- Observability: `X-Switchyard-Hedge: primary|hedge`; access-log fields
+  `hedge` and `hedge_delay_ms`, the hedge marked in `attempt_chain`
+  (`deployment:outcome:hedge`); one `upstream.attempt` span per lane with
+  `switchyard.hedge`; metrics `switchyard_hedges_total{deployment,outcome}`
+  and `switchyard_hedge_delay_seconds{deployment}`; the explanation's
+  `hedging` (primary, delay and its source, candidate); and in
+  `/admin/v1/providers` each deployment's `latency.stream_ttft_p95_ms`,
+  `latency.response_ttft_p95_ms` and `hedges`.
+- Never hedged: requests with a hosted or server-side tool (any tool but
+  a `function` tool, or chat's `web_search_options`), counted
+  `skipped_tools`, since a second attempt could run the tool twice.
+- An explicit `budget_ratio: 0` or `max_extra_cost_ratio: 0` is refused
+  (set `enabled: false`); `min_delay: 0s` means no floor. A fixed `delay`
+  at or above `routing.request_timeout` or every provider's `first_token`
+  timeout is warned about. Non-streaming requests use the catalog hint's
+  `ttft_ms` plus the expected output at `tokens_per_sec` until 20 answers
+  are measured.
+- A canceled loser whose upstream reported usage is charged it exactly; a
+  request neither lane served is settled without the reservation of a
+  hedge that never reached its upstream.
+- A request whose policy does not hedge takes the executor's sequential
+  path as before, with the same allocations.
+
+### Streaming coalescing (P15)
+
+- Identical concurrent streaming misses with an exact key (and the same
+  `include_usage`) share one upstream stream: followers replay the
+  leader's events from the start, then follow it live, byte for byte.
+  The shared buffer is bounded by `cache.max_entry_bytes`: a follower
+  that has not started when it overflows makes its own call, one that
+  falls behind ends with an error event (`coalesced_stream_interrupted`).
+  Followers get `X-Switchyard-Cache: coalesced`, 0 attempts and the
+  route reason `cache_coalesced`, and are accounted like hits
+  (`cache_status` `coalesced`, cost 0, counted in `cache_hit_rate`).
+- The key includes the whole `stream_options` object as sent. A stream
+  whose route a budget downgraded is not shared, and nobody joins a
+  stream once it is marked content-filtered.
+- Any request may lead a shared stream, and its deadline caps it; a
+  request follows only when that costs it at most a tenth of its own
+  timeout (else it makes its own call, counted `deadline`), so clients
+  that set their own timeout still share. When the leading request's
+  client goes away while others follow, it hands the stream over: the
+  flight is sealed, the upstream stream goes on for them until it ends,
+  the last of them leaves or the cap passes, and the leading request pays
+  for all of it, once. Followers cut at the cap get the timeout error
+  event, logged `timeout`.
+- New metric `switchyard_cache_coalesced_streams_total{outcome}`;
+  `switchyard_cache_coalesce_waiting` counts stream followers too. A
+  cacheable stream nobody follows costs two more allocations than before
+  with an adapter that does not watch its context, and about 20 more
+  (about 3 %) through the HTTP adapters, which make the leader's context
+  build its standard-library deadline context and watch its parent; no
+  goroutine is added.
+
 ## v0.7.0 (2026-11-30)
 
 Adds a dynamic control plane: tenants and API keys issued, changed,

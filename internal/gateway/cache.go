@@ -120,6 +120,7 @@ type cacheLayer struct {
 	lookupTimeout time.Duration
 	maxEntryBytes int
 	coalescer     cache.Coalescer
+	streams       cache.StreamCoalescer
 	writes        writePool
 	// warnAt holds, per layer (exact, semantic), the Unix time in
 	// nanoseconds before which a failure is not logged again.
@@ -190,8 +191,14 @@ type cacheState struct {
 	vec       []float32
 	// overhead is the embedding's cost, charged as the request's overhead.
 	overhead usage.Money
-	// entry is the cached response of a hit.
-	entry *cache.Entry
+	// entry is the cached response of a hit, or for a coalesced stream
+	// the deployment and dropped parameters of the stream it followed,
+	// without a body; sharedUsage is that stream's usage.
+	entry       *cache.Entry
+	sharedUsage *schema.Usage
+	// lead is the state of a request that leads a coalesced stream (see
+	// leadStream), kept here so that leading allocates nothing of its own.
+	lead leadState
 	// body is a successful non-streaming miss's upstream body. agg folds a
 	// streamed miss's chunks, while a write may happen; aggBytes counts the
 	// raw size of the chunks it took, and aggOver is set once that passed
@@ -569,6 +576,13 @@ func entryProvider(deployment string) string {
 // exact key.
 func (st *cacheState) coalesces(stream bool) bool {
 	return st.eligible && !stream && st.key != ""
+}
+
+// coalescesStream reports whether a streaming request that missed shares
+// its upstream stream with identical concurrent streaming misses (see
+// serveStreamMiss): a stream with an exact key.
+func (st *cacheState) coalescesStream(stream bool) bool {
+	return st.eligible && stream && st.key != ""
 }
 
 // startAggregating starts folding a streamed miss's chunks into a body to

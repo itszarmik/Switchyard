@@ -40,6 +40,9 @@ type step struct {
 	chunks []string
 	// end is what the stream returns after its chunks; nil means io.EOF.
 	end error
+	// pause, when set, is waited for before the stream's chunk pauseAt.
+	pause   <-chan struct{}
+	pauseAt int
 	// unsent fails the call before the request reaches the upstream, as a
 	// dial failure does. Every other call is marked sent, through the
 	// context's HTTP client trace, as the adapters' transport does once
@@ -59,6 +62,17 @@ type scripted struct {
 	kinds    []string
 	inFlight int
 	peak     int
+	// canceled counts the calls whose context ended while they waited
+	// (hang, hold or delay): the client going away, as the upstream sees
+	// it.
+	canceled int
+}
+
+// cancels returns how many calls saw their context end.
+func (a *scripted) cancels() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.canceled
 }
 
 func (a *scripted) script(steps ...step) {
@@ -95,6 +109,9 @@ func (a *scripted) begin(ctx context.Context, kind string) (step, error) {
 		a.mu.Unlock()
 	}()
 	ctxErr := func() error {
+		a.mu.Lock()
+		a.canceled++
+		a.mu.Unlock()
 		kind := providers.KindCanceled
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			kind = providers.KindTimeout
@@ -147,7 +164,7 @@ func (a *scripted) stream(ctx context.Context, kind string) (providers.Stream, e
 	if chunks == nil {
 		chunks = defaultChunks
 	}
-	return &endStream{scriptStream: scriptStream{chunks: chunks}, end: s.end, rid: a.name + "-rid"}, nil
+	return &endStream{scriptStream: scriptStream{chunks: chunks}, end: s.end, rid: a.name + "-rid", pause: s.pause, pauseAt: s.pauseAt}, nil
 }
 
 func (a *scripted) Chat(ctx context.Context, _ *providers.Request) (*providers.Response, error) {
@@ -173,11 +190,17 @@ func (a *scripted) Embed(ctx context.Context, _ *providers.EmbedRequest) (*provi
 // endStream is a scriptStream that ends with end instead of io.EOF.
 type endStream struct {
 	scriptStream
-	end error
-	rid string
+	end     error
+	rid     string
+	pause   <-chan struct{}
+	pauseAt int
 }
 
 func (s *endStream) Next() (*schema.ChatChunk, error) {
+	if s.pause != nil && s.i == s.pauseAt {
+		<-s.pause
+		s.pause = nil
+	}
 	c, err := s.scriptStream.Next()
 	if errors.Is(err, io.EOF) && s.end != nil {
 		return nil, s.end

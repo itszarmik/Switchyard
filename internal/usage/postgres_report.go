@@ -67,7 +67,7 @@ func (l *reportLimiter) release(tenant string) {
 // cache_status is one of the hit statuses. They are constants, safe to
 // splice; cache_status is NOT NULL, so NOT cacheHitSQL is the miss
 // condition.
-const cacheHitSQL = "cache_status IN ('" + CacheStatusExact + "', '" + CacheStatusSemantic + "')"
+const cacheHitSQL = "cache_status IN ('" + CacheStatusExact + "', '" + CacheStatusSemantic + "', '" + CacheStatusCoalesced + "')"
 
 // aggregateSQL selects the sums an accumulator needs, in scanAccumulator's
 // order, from fromSQL. Money sums are exact NUMERIC values, read as text.

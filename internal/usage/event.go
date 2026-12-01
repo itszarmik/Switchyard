@@ -20,12 +20,29 @@ const (
 	CacheStatusExact = "exact"
 	// CacheStatusSemantic: served from the semantic cache.
 	CacheStatusSemantic = "semantic"
+	// CacheStatusCoalesced: a streaming request served by replaying an
+	// identical concurrent request's upstream stream (in-process
+	// coalescing), without an upstream call of its own.
+	CacheStatusCoalesced = "coalesced"
 )
 
-// IsCacheHit reports whether status is a cache hit: CacheStatusExact or
-// CacheStatusSemantic.
+// Hedge lanes recorded in Event.Hedge (DESIGN §14.9).
+const (
+	// HedgePrimary: the request's first attempt served it after a hedge
+	// started.
+	HedgePrimary = "primary"
+	// HedgeHedge: the hedge served it.
+	HedgeHedge = "hedge"
+	// HedgeFailed: both attempts failed before answering; a later
+	// fallback, or the error, answered.
+	HedgeFailed = "failed"
+)
+
+// IsCacheHit reports whether status is a cache hit: CacheStatusExact,
+// CacheStatusSemantic or CacheStatusCoalesced, each an answer without an
+// upstream call of the request's own.
 func IsCacheHit(status string) bool {
-	return status == CacheStatusExact || status == CacheStatusSemantic
+	return status == CacheStatusExact || status == CacheStatusSemantic || status == CacheStatusCoalesced
 }
 
 // Event is the ledger record of one gateway request (DESIGN §12.2),
@@ -62,8 +79,8 @@ type Event struct {
 	// or "" if the request did not fall back. RouteReason explains the
 	// routing decision.
 	FallbackReason, RouteReason string
-	// CacheStatus is CacheStatusMiss, CacheStatusExact or
-	// CacheStatusSemantic. A hit costs 0, and its baseline cost, the hit's
+	// CacheStatus is CacheStatusMiss, CacheStatusExact,
+	// CacheStatusSemantic or CacheStatusCoalesced. A hit costs 0, and its baseline cost, the hit's
 	// tokens at the baseline model's price, counts as cache savings
 	// (DESIGN §12.4).
 	CacheStatus string
@@ -127,6 +144,18 @@ type Event struct {
 	// LatencyMS is the request's duration and TTFTMS its time to first
 	// token, in milliseconds (0 when not applicable).
 	LatencyMS, TTFTMS float64
+
+	// Hedge is set for a request whose hedge started (DESIGN §14.9):
+	// HedgePrimary or HedgeHedge, the attempt that answered, or
+	// HedgeFailed when both failed first; "" when no hedge started.
+	// HedgeDelayMS is the delay after which the hedge started.
+	// HedgeOverheadCost is the part of OverheadCost that is estimated:
+	// the input, at its deployment's prices, of each attempt canceled
+	// because the other answered first, after it had reached its upstream,
+	// which may bill input it already processed.
+	Hedge             string
+	HedgeDelayMS      float64
+	HedgeOverheadCost Money
 
 	// Tags are the client's attribution tags (X-Switchyard-Tags).
 	Tags map[string]string

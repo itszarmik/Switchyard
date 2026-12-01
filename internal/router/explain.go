@@ -53,6 +53,33 @@ type Explanation struct {
 	DroppedParams []string `json:"dropped_params"`
 	// Warnings are the policy's warnings about ignored request headers.
 	Warnings []string `json:"warnings"`
+	// Hedging is how the request's first attempt would be hedged when its
+	// policy enables hedging (DESIGN §14.9), or nil (omitted). The router
+	// leaves it nil; the gateway's explain endpoint fills it in.
+	Hedging *HedgingInfo `json:"hedging,omitempty"`
+}
+
+// HedgingInfo explains the hedge of a request's first attempt, as the
+// replica's live health would plan it now.
+type HedgingInfo struct {
+	// Primary is the deployment of the first attempt, and Candidate the
+	// deployment the hedge would start on, or "" when none can take it.
+	Primary   string `json:"primary"`
+	Candidate string `json:"candidate,omitempty"`
+	// DelayMs is the delay after which the hedge would start, and
+	// DelaySource where it comes from: fixed (hedging.delay), p95 (the
+	// primary's measured p95 time to first token) or hint (its catalog
+	// latency hint, until enough are measured).
+	DelayMs     float64 `json:"delay_ms"`
+	DelaySource string  `json:"delay_source,omitempty"`
+	// Skip is why the request would not be hedged now, or "": tools (it
+	// has a hosted or server-side tool, which a second attempt could run
+	// twice), no estimate (delay auto without a measurement or a usable
+	// hint), keepalive (a keep-alive is due before the delay ends, which
+	// would commit the response first), or no candidate (the plan has no
+	// other deployment that can take it: behind an open breaker, at
+	// max_concurrency, or pricier than max_extra_cost_ratio allows).
+	Skip string `json:"skip,omitempty"`
 }
 
 // AssessmentInfo is the assessment as explained. It never holds request

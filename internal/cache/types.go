@@ -22,6 +22,9 @@ const (
 	StatusMiss     = "miss"
 	StatusExact    = "exact"
 	StatusSemantic = "semantic"
+	// StatusCoalesced is a stream served by replaying an identical
+	// concurrent request's upstream stream (see StreamCoalescer).
+	StatusCoalesced = "coalesced"
 )
 
 // Cache layers, as metric labels.

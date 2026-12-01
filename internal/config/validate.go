@@ -129,6 +129,7 @@ func (st *loadState) validate(c *Config) {
 	st.validateShadow(c, models)
 	st.validateCache(c, models)
 	st.validatePromptCache(c)
+	st.validateHedging(c)
 	st.validateRateLimits(c)
 	st.validateTracing(&c.Telemetry.Tracing)
 	st.validateControlPlane(c)

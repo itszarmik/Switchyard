@@ -654,7 +654,8 @@ func TestPostgresReportsDoNotStarveWriter(t *testing.T) {
 		SELECT 'seed-'||g, $1::timestamptz + (g % 86400) * interval '1 second', 'attacker', 'k', 'chat', 'm'||(g % 1000), '', 'd', 'p',
 		false, 200, 1, '', '', 'miss', 10, 0, 0, 10, true, false, 0.000001, true, '{}', 'm', 0.000001, 0, 1, 1,
 		jsonb_build_object('a', (g % 50000)::text, 'b', (g % 7)::text), 'v',
-		'balanced', 'observe', 'm@p', 0.0000005, true, 'coding', 0
+		'balanced', 'observe', 'm@p', 0.0000005, true, 'coding', 0,
+		'', 0, 0
 		FROM generate_series(1, 300000) g`, month); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -943,5 +944,81 @@ func TestPostgresMigration0005(t *testing.T) {
 	}
 	if applied, err := Migrate(ctx, db.admin); err != nil || len(applied) != 0 {
 		t.Errorf("a second Migrate applied %v, %v", applied, err)
+	}
+}
+
+// TestPostgresMigration0006Hedging: the hedging migration applies on a
+// database at 0005 with rows already written (read as not hedged), is
+// safe to run again, and the ledger writes the hedge columns; a coalesced
+// stream counts as a cache hit in reports, as in the memory ledger.
+func TestPostgresMigration0006Hedging(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	ctx := context.Background()
+	ms, err := loadMigrations(migrationFiles, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) < 6 || ms[5].version != 6 {
+		t.Fatalf("migrations = %v, want 0001 to 0006", ms)
+	}
+	if _, err := migrate(ctx, db.admin, ms[:5]); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"CREATE TABLE usage_events_p202611 PARTITION OF usage_events FOR VALUES FROM ('2026-11-01T00:00:00Z') TO ('2026-12-01T00:00:00Z')",
+		`INSERT INTO usage_events (id, ts, tenant, key_id, endpoint, requested_model, alias, deployment, provider, stream, status,
+			attempts, fallback_reason, route_reason, cache_status, input_tokens, cached_input_tokens, cache_write_tokens,
+			output_tokens, usage_known, usage_estimated, cost_usd, cost_known, pricing, baseline_model, baseline_cost_usd,
+			overhead_cost_usd, latency_ms, ttft_ms, tags, config_version)
+		VALUES ('old', '2026-11-05T12:00:00Z', 'acme', 'k1', '/v1/chat/completions', 'gpt', '', 'gpt@openai', 'openai', false, 200,
+			1, '', 'cheapest_eligible', 'miss', 10, 0, 0, 5, true, false, 0.25, true, '{}', 'gpt', 0.5, 0, 1, 1, '{}', 'v1')`,
+	} {
+		if _, err := db.admin.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := migrate(ctx, db.admin, ms); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.admin.Exec(ctx, ms[5].sql); err != nil {
+		t.Errorf("re-running 0006: %v", err)
+	}
+	l := openLedger(t, db.dsn, PostgresOptions{FlushInterval: 10 * time.Millisecond})
+	ts := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	l.Record(&Event{
+		ID: "hedged", Time: ts, Tenant: "acme", KeyID: "k1", Endpoint: "/v1/chat/completions", Deployment: "m@b",
+		Status: 200, Attempts: 2, CacheStatus: CacheStatusMiss, UsageKnown: true, CostKnown: true, Cost: mustMoney(t, "0.01"),
+		OverheadCost: mustMoney(t, "0.000014"), Hedge: HedgeHedge, HedgeDelayMS: 95.5, HedgeOverheadCost: mustMoney(t, "0.000014"),
+	})
+	l.Record(&Event{
+		ID: "coalesced", Time: ts, Tenant: "acme", KeyID: "k1", Endpoint: "/v1/chat/completions", Deployment: "m@b",
+		Status: 200, CacheStatus: CacheStatusCoalesced, UsageKnown: true, CostKnown: true, Stream: true,
+	})
+	closeLedger(t, l)
+
+	var hedge string
+	var delay float64
+	var overhead string
+	if err := db.admin.QueryRow(ctx, "SELECT hedge, hedge_delay_ms, hedge_overhead_cost_usd::text FROM usage_events WHERE id = 'hedged'").Scan(&hedge, &delay, &overhead); err != nil {
+		t.Fatal(err)
+	}
+	if hedge != HedgeHedge || delay != 95.5 || !strings.HasPrefix(overhead, "0.000014") {
+		t.Errorf("row = hedge %q, delay %v, overhead %s", hedge, delay, overhead)
+	}
+	if err := db.admin.QueryRow(ctx, "SELECT hedge, hedge_delay_ms FROM usage_events WHERE id = 'old'").Scan(&hedge, &delay); err != nil {
+		t.Fatal(err)
+	}
+	if hedge != "" || delay != 0 {
+		t.Errorf("old row = hedge %q, delay %v, want not hedged", hedge, delay)
+	}
+	pg := openLedger(t, db.dsn, PostgresOptions{})
+	defer closeLedger(t, pg)
+	r, err := pg.Report(ctx, Query{Tenant: "acme", From: ts.Add(-time.Hour), To: ts.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Totals.Requests != 3 || r.Totals.CacheHitRate != 1.0/3 {
+		t.Errorf("report totals: %d requests, hit rate %v, want 3 and 1/3", r.Totals.Requests, r.Totals.CacheHitRate)
 	}
 }

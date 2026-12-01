@@ -68,6 +68,7 @@ func (g *snapshot) ChatCompletions(ctx context.Context, ex Exchange) {
 	}
 	rec.requestedModel = req.Model()
 	rec.stream = req.Stream()
+	rec.sideEffects = chatSideEffects(req)
 	markStream(ctx, req.Stream())
 	if req.Stream() {
 		release, ok := g.acquireStream(ctx, ex, rec)
@@ -109,9 +110,13 @@ func (g *snapshot) ChatCompletions(ctx context.Context, ex Exchange) {
 // hits, without an upstream call; otherwise, or when the first fails or
 // its client goes away, each executes on its own. So does one whose own
 // policy forbids the deployment that answered the first (see
-// entryAllowed), as for any cached answer.
+// entryAllowed), as for any cached answer. A streaming request with an
+// exact key shares its upstream stream the same way (see
+// serveStreamMiss).
 func (g *snapshot) serveMiss(ctx context.Context, ex Exchange, rec *record, req *schema.ChatRequest, rr *routeRequest, rt *routed, preq policy.Request) {
-	run := func(ctx context.Context) {
+	// run routes under ctx and executes under execCtx, which is ctx but
+	// for a coalescing leader (see leadStream).
+	run := func(ctx, execCtx context.Context, ex Exchange) {
 		rt, e := g.routeDecide(ctx, rr, rt, preq)
 		if e != nil {
 			g.failRoute(ex, rec, rt, e)
@@ -119,17 +124,21 @@ func (g *snapshot) serveMiss(ctx context.Context, ex Exchange, rec *record, req 
 		}
 		g.usePlan(rec, rt)
 		rec.cache.startAggregating(req.Stream())
-		g.execute(ctx, ex, rec, g.chatTry(ex, rec, req, nil))
+		g.execute(execCtx, ex, rec, g.chatStage(ex, rec, req, nil))
 	}
-	if !rec.cache.coalesces(req.Stream()) {
-		run(ctx)
+	switch {
+	case rec.cache.coalescesStream(req.Stream()):
+		g.serveStreamMiss(ctx, ex, rec, req, rt, run)
+		return
+	case !rec.cache.coalesces(req.Stream()):
+		run(ctx, ctx, ex)
 		g.writeCache(rec)
 		return
 	}
 	led := false
 	e, shared, _ := g.cache.coalescer.Do(ctx, rec.cache.key, func(ctx context.Context) (*cache.Entry, bool) {
 		led = true
-		run(ctx)
+		run(ctx, ctx, ex)
 		e, _ := g.cacheEntry(rec)
 		return e, e != nil
 	})
@@ -140,7 +149,7 @@ func (g *snapshot) serveMiss(ctx context.Context, ex Exchange, rec *record, req 
 		g.serveHit(ex, rec, req, rt)
 		return
 	case !led:
-		run(ctx)
+		run(ctx, ctx, ex)
 	}
 	g.writeCache(rec)
 }
@@ -159,17 +168,13 @@ func chatRoute(ex Exchange, rec *record, req *schema.ChatRequest, size int) rout
 	}
 }
 
-// chatTry returns the attempt function of a chat request. conv, when set,
+// chatStage returns the stage function of a chat request. conv, when set,
 // translates the response for the client (the completions and Responses
 // shims); it is nil for chat completions, which are forwarded as is.
-func (g *snapshot) chatTry(ex Exchange, rec *record, req *schema.ChatRequest, conv converter) tryFunc {
-	return func(ctx context.Context, e *planEntry, info *Info) attempt {
+func (g *snapshot) chatStage(ex Exchange, rec *record, req *schema.ChatRequest, conv converter) stageFunc {
+	return func(e *planEntry) staged {
 		d := e.d
-		info.Provider = d.Provider
 		r, dropped := req.Without(dropFields(e.dropped)...)
-		info.DroppedParams = dropped
-		rec.dropped = dropped
-		rec.shadow.req, rec.shadow.orig, rec.shadow.native = r, req, false
 		adapter := g.adapters[d.Provider]
 		preq := &providers.Request{
 			Chat: r, UpstreamModel: d.UpstreamModel, Header: ex.Header(),
@@ -180,14 +185,10 @@ func (g *snapshot) chatTry(ex Exchange, rec *record, req *schema.ChatRequest, co
 		if rec.route != nil {
 			preq.PromptCache = promptCacheOptions(rec.route.eff.PromptCache, d)
 		}
-		if r.Stream() {
-			return g.streamAttempt(ctx, ex, rec, info, r.IncludeUsage(), conv, func(ctx context.Context) (providers.Stream, error) {
-				return adapter.ChatStream(ctx, preq)
-			})
+		return staged{
+			provider: d.Provider, dropped: dropped, chat: true, shadowReq: r, shadowOrig: req, conv: conv,
+			chatAdapter: adapter, preq: preq, stream: r.Stream(), wantUsage: r.Stream() && r.IncludeUsage(),
 		}
-		start := time.Now()
-		resp, err := adapter.Chat(ctx, preq)
-		return g.responseAttempt(ex, rec, start, resp, err, info, conv)
 	}
 }
 
@@ -199,7 +200,7 @@ func (g *snapshot) chatTry(ex Exchange, rec *record, req *schema.ChatRequest, co
 //
 // A converter writes the stream itself, so it may be stateful: it is made
 // per request, and only one attempt ever reaches the stream, since nothing
-// is retried after the commit.
+// is retried after the commit and only the winner of a hedge race writes.
 type converter interface {
 	// response translates a non-streaming answer.
 	response(body []byte) ([]byte, error)
@@ -311,4 +312,16 @@ func clientGone(err error) error {
 // outcome returns the failure kind of an adapter error.
 func outcome(err error) providers.Kind {
 	return providers.Kind(providers.Outcome(err))
+}
+
+// chatSideEffects reports whether a chat request asks the provider to act
+// on its own (see sideEffects): a tool that is not a function tool, or
+// web_search_options.
+func chatSideEffects(req *schema.ChatRequest) bool {
+	if req == nil {
+		return false
+	}
+	tools, _ := req.Field("tools")
+	ws, ok := req.Field("web_search_options")
+	return sideEffects(tools, ok && string(ws) != "null")
 }

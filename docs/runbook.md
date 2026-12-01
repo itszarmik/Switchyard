@@ -51,6 +51,7 @@ prompts, responses, API keys, the admin token, DSNs or Redis passwords.
   [Control plane not syncing](#control-plane-not-syncing) ·
   [Embedding deployment down](#embedding-deployment-down)
 - Providers: [Provider outage and open breakers](#provider-outage-and-open-breakers) ·
+  [Hedging: tuning and alerts](#hedging-tuning-and-alerts) ·
   [Every candidate failing: 503 no_healthy_upstream](#every-candidate-failing-503-no_healthy_upstream) ·
   [Provider key rejected](#provider-key-rejected) ·
   [Gemini tool calls rejected: missing thought signature](#gemini-tool-calls-rejected-missing-thought-signature)
@@ -318,6 +319,101 @@ provider (`model@provider`), or whose policy allows nothing else, fail.
    Remove it afterwards.
 4. For `rate_limited`, raise your quota with the provider, or lower
    traffic to it with `max_concurrency` on the provider.
+
+## Hedging: tuning and alerts
+
+Hedged requests (DESIGN §14.9) are opt-in per policy (`hedging`). They
+trade a few percent more upstream calls for a shorter tail; this section
+is how to set them and what to watch.
+
+**Signal.** `switchyard_hedges_total{deployment,outcome}` and
+`switchyard_hedge_delay_seconds{deployment}`; the access log's `hedge`
+and `hedge_delay_ms`; `X-Switchyard-Hedge` on responses; the ledger's
+`hedge` and `hedge_overhead_cost_usd`; and `GET /admin/v1/providers`
+(each deployment's `latency.stream_ttft_p95_ms`,
+`latency.response_ttft_p95_ms` and `hedges.started`). Useful queries:
+
+```promql
+# The share of races (requests that could hedge) that started a hedge:
+# about 5 % with delay auto, at most what budget_ratio allows.
+sum by (deployment) (rate(switchyard_hedges_total{outcome="launched"}[15m]))
+  / sum by (deployment) (rate(switchyard_hedge_delay_seconds_count[15m]))
+# How often the hedge wins once started: near 0 means the delay is too short.
+sum by (deployment) (rate(switchyard_hedges_total{outcome="won_hedge"}[1h]))
+  / sum by (deployment) (rate(switchyard_hedges_total{outcome="launched"}[1h]))
+# Why hedges did not start.
+sum by (deployment, outcome) (rate(switchyard_hedges_total{outcome=~"skipped_.*"}[15m]))
+```
+
+**Tuning.**
+
+1. **Start with `delay: auto`** and the defaults (`min_delay: 50ms`,
+   `budget_ratio: 0.05`, `max_extra_cost_ratio: 1.0`). `auto` is the
+   primary's p95 time to first token on each replica, so about 5 % of a
+   healthy deployment's requests reach it, which `budget_ratio` matches.
+   Give the catalog's deployments a `latency_hint` (`ttft_ms`, and
+   `tokens_per_sec` for non-streaming requests), or the first 20 answers
+   of each deployment after a start are not hedged
+   (`skipped_no_estimate`).
+2. **A low win rate** (the hedge seldom wins once started) means hedges
+   are spent on requests the primary was about to answer: raise
+   `min_delay`, or set a fixed `delay` above the p95. Non-streaming
+   requests are timed to the whole answer, so a long generation looks
+   slow: for JSON-heavy traffic set a fixed delay, or hedge only streams
+   with a governance rule (`match: {stream: "true"}`, `set: {hedging: …}`).
+3. **`skipped_budget`** high with a slow primary: hedging is capped as
+   intended. Raise `budget_ratio` (to 0.1, say) only if the hedge target
+   has the capacity, since every hedge is a full request to it; never go
+   near 1 during an outage, when the breaker and fallback are the tools.
+4. **`skipped_cost`**: the next deployment is pricier than the primary.
+   Allow it with `max_extra_cost_ratio` (2.0 lets a hedge cost twice as
+   much), or keep a same-price fallback in the plan.
+5. **`skipped_spend`**: a blocking budget cannot hold the hedge's
+   estimate as well as the primary's. Expected near a budget's limit.
+6. **`skipped_keepalive`/`cut_keepalive`**: `routing.stream_keepalive` is
+   shorter than the delay (or the race). A keep-alive commits the
+   response, so it ends the race; keep the keep-alive interval well above
+   the hedge delay.
+7. **`skipped_tools`**: the request carries a hosted or server-side
+   tool (anything but a `function` tool, or `web_search_options`), which a
+   second attempt could run twice. Expected; nothing to tune. Such
+   requests are slow by nature (the provider runs the tool), so they show
+   in the p99 without being hedged.
+8. **`skipped_no_candidate`**: the plan has no other deployment
+   (`model@provider`, a single-deployment model, or
+   `routing.fallback.max_deployments: 1`, which config validation warns
+   about), or its breakers are open or providers saturated.
+
+**Cost.** Each hedge that started and lost after reaching its upstream is
+charged its estimated input as overhead (`hedge_overhead_cost_usd`); the
+usage report's overhead shows the total. Its output is not charged: the
+gateway cannot know how much was generated before the cancellation.
+
+**Alerts to watch.** Hedging has no alert of its own: its effects show in
+the existing ones. `SwitchyardProviderErrorRateHigh` and
+`SwitchyardCircuitBreakerOpen` flag the hedge target taking the extra
+traffic badly (hedges never go to an open breaker or a saturated
+provider, but its errors still count); `SwitchyardBudgetAbove90Percent`
+catches spend growing; `SwitchyardOverheadP99High` is unaffected, since
+the race's waiting is upstream time. A sustained launched share above
+`budget_ratio` cannot happen (the budget caps it); a launched share far
+below it with a high p99 means `skipped_*` reasons are stopping hedges.
+
+**Coalesced streams.** With the exact cache on, identical concurrent
+streams share one upstream stream, which ends at its leading request's
+deadline at the latest. A request joins only when that costs it at most a
+tenth of its own timeout; otherwise it makes its own call (counted
+`switchyard_cache_coalesced_streams_total{outcome="deadline"}`, expected
+when clients send different `X-Switchyard-Timeout-Ms`). When the leading
+request's client goes away, the others keep the stream (counted
+`handed_off`), and the leading request's slots stay held until the shared
+stream ends. A rise in `leader_gone` (streams stopped early) or `lagged`
+(slow clients behind the buffer) is worth a look; raise
+`cache.max_entry_bytes` for long streams.
+
+**Emergency off.** Set `hedging.enabled: false` in the policy (or a
+governance rule's `set.hedging`) and reload: requests in flight finish
+their race, new ones are not hedged.
 
 ## Every candidate failing: 503 no_healthy_upstream
 

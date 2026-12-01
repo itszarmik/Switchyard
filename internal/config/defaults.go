@@ -163,6 +163,7 @@ func applyDefaults(c *Config, explicit func(path string) bool) {
 	applyEvaluationDefaults(&c.Evaluation)
 	applyCacheDefaults(c)
 	applyPromptCacheDefaults(c)
+	applyHedgingDefaults(c, explicit)
 	applyRateLimitDefaults(c, explicit)
 	applyTracingDefaults(&c.Telemetry.Tracing, explicit)
 	setDefault(&c.ControlPlane.PollInterval, Duration(DefaultControlPlanePollInterval))

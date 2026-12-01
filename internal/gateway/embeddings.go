@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"strings"
-	"time"
 
 	"switchyard/internal/catalog"
 	"switchyard/internal/config"
@@ -97,14 +96,12 @@ func (g *snapshot) Embeddings(ctx context.Context, ex Exchange) {
 		rec.respondError(ex, rec.info, e)
 		return
 	}
-	g.execute(ctx, ex, rec, func(ctx context.Context, e *planEntry, info *Info) attempt {
+	g.execute(ctx, ex, rec, func(e *planEntry) staged {
 		d := e.d
-		info.Provider = d.Provider
 		embedder := g.adapters[d.Provider].(providers.Embedder)
-		start := time.Now()
-		resp, err := embedder.Embed(ctx, &providers.EmbedRequest{
-			Embedding: req, UpstreamModel: d.UpstreamModel, Header: ex.Header(),
-		})
-		return g.responseAttempt(ex, rec, start, resp, err, info, nil)
+		ereq := &providers.EmbedRequest{Embedding: req, UpstreamModel: d.UpstreamModel, Header: ex.Header()}
+		return staged{provider: d.Provider, call: func(ctx context.Context) (*providers.Response, error) {
+			return embedder.Embed(ctx, ereq)
+		}}
 	})
 }

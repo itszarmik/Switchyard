@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
-	"time"
 
 	"switchyard/internal/catalog"
 	"switchyard/internal/providers"
@@ -104,7 +103,7 @@ func (g *snapshot) Completions(ctx context.Context, ex Exchange) {
 	if shimErr != nil {
 		chat = nil
 	}
-	g.execute(ctx, ex, rec, g.completionTry(ex, rec, req, chat))
+	g.execute(ctx, ex, rec, g.completionStage(ex, rec, req, chat))
 }
 
 // native reports whether d serves legacy completions natively.
@@ -113,37 +112,33 @@ func (g *snapshot) native(d *catalog.Deployment) bool {
 	return ok && d.ProviderType == "openai" && d.Capabilities.Has(schema.CapCompletions)
 }
 
-// completionTry returns the attempt function of a legacy completion: a
+// completionStage returns the stage function of a legacy completion: a
 // native call on a deployment that serves completions, else the chat shim
 // with chat, the request translated (nil when only native deployments are
 // planned).
-func (g *snapshot) completionTry(ex Exchange, rec *record, req *schema.CompletionRequest, chat *schema.ChatRequest) tryFunc {
-	shim := g.chatTry(ex, rec, chat, completionShim{})
-	return func(ctx context.Context, e *planEntry, info *Info) attempt {
+func (g *snapshot) completionStage(ex Exchange, rec *record, req *schema.CompletionRequest, chat *schema.ChatRequest) stageFunc {
+	shim := g.chatStage(ex, rec, chat, completionShim{})
+	return func(e *planEntry) staged {
 		d := e.d
 		if !g.native(d) {
-			info.Shim = ShimChat
-			return shim(ctx, e, info)
+			s := shim(e)
+			s.shim = ShimChat
+			return s
 		}
-		info.Shim = ""
-		info.Provider = d.Provider
-		rec.shadow.native = true
 		r, dropped := req.Without(dropFields(e.dropped)...)
-		info.DroppedParams = dropped
-		rec.dropped = dropped
 		adapter := g.adapters[d.Provider].(providers.Completer)
 		creq := &providers.CompletionRequest{
 			Completion: r, UpstreamModel: d.UpstreamModel, Header: ex.Header(),
 			NoStreamUsage: !d.Capabilities.Has(schema.CapStreamUsage),
 		}
+		s := staged{provider: d.Provider, dropped: dropped, native: true}
 		if r.Stream() {
-			return g.streamAttempt(ctx, ex, rec, info, r.IncludeUsage(), nil, func(ctx context.Context) (providers.Stream, error) {
-				return adapter.CompletionStream(ctx, creq)
-			})
+			s.wantUsage = r.IncludeUsage()
+			s.open = func(ctx context.Context) (providers.Stream, error) { return adapter.CompletionStream(ctx, creq) }
+		} else {
+			s.call = func(ctx context.Context) (*providers.Response, error) { return adapter.Completion(ctx, creq) }
 		}
-		start := time.Now()
-		resp, err := adapter.Completion(ctx, creq)
-		return g.responseAttempt(ex, rec, start, resp, err, info, nil)
+		return s
 	}
 }
 

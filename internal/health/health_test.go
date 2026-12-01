@@ -701,7 +701,7 @@ func TestCommitAndFinish(t *testing.T) {
 		clk.Advance(cfg.OpenFor)
 		p1, _ := d.Admit(false)
 		p2, _ := d.Admit(false)
-		d.Commit(p1, 10*time.Millisecond)
+		d.Commit(p1, 10*time.Millisecond, true)
 		if d.State() != StateClosed || d.Skip() != "" {
 			t.Fatalf("state %s, Skip %q after the probe committed", d.State(), d.Skip())
 		}
@@ -732,7 +732,7 @@ func TestCommitAndFinish(t *testing.T) {
 				d := tr.Deployment("m@a", "a", LatencyHint{})
 				for range 3 {
 					a, _ := d.Admit(false)
-					d.Commit(a, time.Millisecond)
+					d.Commit(a, time.Millisecond, true)
 					d.Finish(Result{Kind: tt.kind})
 				}
 				if got := d.State() == StateOpen; got != tt.opens {
@@ -746,7 +746,7 @@ func TestCommitAndFinish(t *testing.T) {
 		d := tr.Deployment("m@a", "a", LatencyHint{})
 		for _, k := range []providers.Kind{providers.KindTransport, providers.KindTransport, "", providers.KindTransport} {
 			a, _ := d.Admit(false)
-			d.Commit(a, 0)
+			d.Commit(a, 0, true)
 			d.Finish(Result{Kind: k, TokensPerSec: 50})
 		}
 		if d.State() != StateClosed {
