@@ -797,7 +797,12 @@ func (g *snapshot) purge(w http.ResponseWriter, r *http.Request) {
 		server.Audit(r, auditPurge, server.AuditRejected, slog.String("reason", "invalid_body"))
 		return
 	}
-	if _, _, ok := g.directory().Tenant(req.Tenant); !ok || req.Tenant == "" {
+	actor := server.ActorFrom(r.Context())
+	if !actor.Operator() && req.Tenant == "" {
+		req.Tenant = actor.TenantID // a tenant admin token purges its own scope
+	}
+	// Another tenant is unknown to a tenant admin token.
+	if _, _, ok := g.directory().Tenant(req.Tenant); !ok || req.Tenant == "" || !actor.Allows(req.Tenant) {
 		apierror.WriteParam(w, http.StatusBadRequest, apierror.TypeInvalidRequest, "unknown_tenant",
 			"The tenant is missing or is not configured.", "tenant")
 		// An unknown tenant id is client input; it is not logged.

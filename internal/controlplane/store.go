@@ -26,6 +26,9 @@ var (
 	ErrDeleted = errors.New("controlplane: deleted")
 	// ErrInactive is the rotation of a key past its expiry.
 	ErrInactive = errors.New("controlplane: inactive")
+	// ErrDuplicateProvider is a credential for a provider its tenant
+	// already has an active credential for.
+	ErrDuplicateProvider = errors.New("controlplane: the tenant already has a credential for the provider")
 )
 
 // Page selects a page of a listing, in id order.
@@ -44,6 +47,10 @@ type Changes struct {
 	// for (or, for a full load, the active rows).
 	Tenants []Tenant
 	Keys    []Key
+	// Credentials and AdminTokens are the changed (or, for a full load,
+	// active) credentials and tenant admin tokens.
+	Credentials []Credential
+	AdminTokens []AdminToken
 	// Version is the highest version of any row, and at least the one
 	// asked for.
 	Version int64
@@ -88,8 +95,9 @@ type Store interface {
 	// returned). ifVersion, when not 0, must be the tenant's version
 	// (ErrVersionMismatch). A deleted tenant is ErrDeleted.
 	UpdateTenant(ctx context.Context, id string, ifVersion int64, update func(*Tenant) error) (Tenant, error)
-	// DeleteTenant deletes the tenant id and revokes its active keys, in
-	// one write. A tenant already deleted is returned as it is.
+	// DeleteTenant deletes the tenant id, revokes its active keys and
+	// admin tokens and deletes its credentials, in one write. A tenant
+	// already deleted is returned as it is.
 	DeleteTenant(ctx context.Context, id string, ifVersion int64) (Tenant, error)
 
 	// ListKeys returns a page of the tenant's keys in id order.
@@ -113,6 +121,39 @@ type Store interface {
 	// grace, or at its own expiry if that is sooner. A revoked key is
 	// ErrDeleted, an expired one ErrInactive.
 	RotateKey(ctx context.Context, id string, ifVersion int64, next Key, grace time.Duration) (old, created Key, err error)
+
+	// ListCredentials returns a page of the tenant's credentials in id
+	// order, or, with tenantID "", of every tenant's in (tenant, id)
+	// order, for a rewrap: p.After is then a CredentialCursor.
+	ListCredentials(ctx context.Context, tenantID string, p Page) ([]Credential, error)
+	// GetCredential returns the tenant's credential id, deleted or not, or
+	// ErrNotFound. Credential ids are unique per tenant.
+	GetCredential(ctx context.Context, tenantID, id string) (Credential, error)
+	// CreateCredential stores c, which must be valid and sealed, for its
+	// active tenant (ErrNotFound otherwise, ErrDeleted if deleted);
+	// ErrDuplicateID if the tenant uses its id, ErrDuplicateProvider if
+	// the tenant has an active credential for its provider.
+	CreateCredential(ctx context.Context, c Credential) (Credential, error)
+	// UpdateCredential is UpdateTenant for a credential: update may change
+	// its Sealed and Hint only (a replace or a rewrap). A deleted
+	// credential is ErrDeleted.
+	UpdateCredential(ctx context.Context, tenantID, id string, ifVersion int64, update func(*Credential) error) (Credential, error)
+	// DeleteCredential deletes the tenant's credential id and destroys its
+	// sealed key. A credential already deleted is returned as it is.
+	DeleteCredential(ctx context.Context, tenantID, id string, ifVersion int64) (Credential, error)
+
+	// ListAdminTokens returns a page of the tenant's admin tokens in id
+	// order.
+	ListAdminTokens(ctx context.Context, tenantID string, p Page) ([]AdminToken, error)
+	// GetAdminToken returns the admin token id, revoked or not, or
+	// ErrNotFound.
+	GetAdminToken(ctx context.Context, id string) (AdminToken, error)
+	// CreateAdminToken stores t for its active tenant, as CreateKey does;
+	// ErrDuplicateID or ErrDuplicateHash if its id or hash is used.
+	CreateAdminToken(ctx context.Context, t AdminToken) (AdminToken, error)
+	// RevokeAdminToken revokes the admin token id. A token already revoked
+	// is returned as it is.
+	RevokeAdminToken(ctx context.Context, id string, ifVersion int64) (AdminToken, error)
 }
 
 // MemoryStore is a Store and Listener in memory, for tests and
@@ -125,7 +166,10 @@ type MemoryStore struct {
 	version int64
 	tenants map[string]Tenant
 	keys    map[string]Key
-	hashes  map[string]string // hash -> key id
+	hashes  map[string]string        // hash -> key id
+	creds   map[[2]string]Credential // by tenant and id
+	tokens  map[string]AdminToken
+	tokHash map[string]string // hash -> admin token id
 	now     func() time.Time
 	// listeners are the channels of the Listen calls in progress;
 	// silent, when set, sends no notifications.
@@ -152,6 +196,7 @@ func NewMemoryStore(now func() time.Time) *MemoryStore {
 	id, _ := randomID("inst_")
 	return &MemoryStore{
 		tenants: map[string]Tenant{}, keys: map[string]Key{}, hashes: map[string]string{},
+		creds: map[[2]string]Credential{}, tokens: map[string]AdminToken{}, tokHash: map[string]string{},
 		now: now, listeners: map[chan struct{}]bool{}, installation: id,
 	}
 }
@@ -258,6 +303,24 @@ func (m *MemoryStore) Changes(_ context.Context, since int64) (Changes, error) {
 		if k.Version > since && (since > 0 || !k.Revoked()) {
 			c.Keys = append(c.Keys, cloneKey(k))
 		}
+	}
+	for _, id := range slices.SortedFunc(maps.Keys(m.creds), compareCredKeys) {
+		cr := m.creds[id]
+		if cr.Version > since && (since > 0 || !cr.Deleted()) {
+			c.Credentials = append(c.Credentials, cloneCredential(cr))
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(m.tokens)) {
+		t := m.tokens[id]
+		if t.Version > since && (since > 0 || !t.Revoked()) {
+			c.AdminTokens = append(c.AdminTokens, t)
+		}
+	}
+	for _, cr := range m.creds {
+		c.Version = max(c.Version, cr.Version)
+	}
+	for _, t := range m.tokens {
+		c.Version = max(c.Version, t.Version)
 	}
 	// The version covers every row, deleted ones included, as a
 	// database's max(version) does; m.version is its sequence.
@@ -382,6 +445,19 @@ func (m *MemoryStore) DeleteTenant(_ context.Context, id string, ifVersion int64
 		if k.TenantID == id && !k.Revoked() {
 			k.RevokedAt, k.UpdatedAt, k.Version = now, now, v
 			m.keys[kid] = k
+		}
+	}
+	for cid, c := range m.creds {
+		if c.TenantID == id && !c.Deleted() {
+			c.DeletedAt, c.UpdatedAt, c.Version = now, now, v
+			shred(&c)
+			m.creds[cid] = c
+		}
+	}
+	for tid, tok := range m.tokens {
+		if tok.TenantID == id && !tok.Revoked() {
+			tok.RevokedAt, tok.UpdatedAt, tok.Version = now, now, v
+			m.tokens[tid] = tok
 		}
 	}
 	return cloneTenant(t), nil

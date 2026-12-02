@@ -20,6 +20,7 @@ import (
 	"switchyard/internal/auth"
 	"switchyard/internal/config"
 	"switchyard/internal/reqctx"
+	"switchyard/internal/secrets"
 	"switchyard/internal/server"
 )
 
@@ -63,6 +64,15 @@ const (
 	codePrecondition  = "precondition_failed"
 	codeInactive      = "key_inactive"
 	codeInvalidSource = "invalid_source"
+	// BYOK (DESIGN §16.2).
+	codeCredentialMissing  = "credential_not_found" //nolint:gosec // G101: an error code or reason, not a credential
+	codeCredentialConflict = "credential_conflict"  //nolint:gosec // G101: an error code or reason, not a credential
+	codeCredentialsOff     = "credentials_unavailable"
+	codeCredentialRejected = "credential_rejected" //nolint:gosec // G101: an error code or reason, not a credential
+	codeVerificationFailed = "verification_unavailable"
+	codeAdminTokenMissing  = "admin_token_not_found"
+	codeInvalidVerify      = "invalid_verify"
+	codeForbiddenScope     = server.ForbiddenScopeCode
 )
 
 // Audit actions.
@@ -74,6 +84,13 @@ const (
 	auditKeyUpdate    = "key.update"
 	auditKeyRevoke    = "key.revoke"
 	auditKeyRotate    = "key.rotate"
+	// BYOK (DESIGN §16.2).
+	auditCredentialCreate  = "credential.create"  //nolint:gosec // G101: an error code or reason, not a credential
+	auditCredentialReplace = "credential.replace" //nolint:gosec // G101: an error code or reason, not a credential
+	auditCredentialDelete  = "credential.delete"  //nolint:gosec // G101: an error code or reason, not a credential
+	auditCredentialRewrap  = "credentials.rewrap"
+	auditAdminTokenCreate  = "admin_token.create"
+	auditAdminTokenRevoke  = "admin_token.revoke" //nolint:gosec // G101: an error code or reason, not a credential
 )
 
 // AdminOptions configures the admin API.
@@ -95,17 +112,38 @@ type AdminOptions struct {
 	Syncer *Syncer
 	// Now is the clock for statuses and expiries. Nil means time.Now.
 	Now func() time.Time
+	// KMS seals the tenants' credentials (bring your own key, DESIGN
+	// §16.2); nil refuses to store them (503 credentials_unavailable).
+	KMS secrets.KMS
+	// Verify, when set, checks a tenant's API key for a provider with one
+	// cheap authenticated call, for ?verify=true: nil when the provider
+	// accepted it, a *providers.Error otherwise.
+	Verify func(ctx context.Context, provider, apiKey string) error
+	// CredentialHealth, when set, reports what this replica's routing
+	// knows of a credential's key, by its Fingerprint: "" (nothing
+	// wrong), "rejected" (the provider refused it) or "rate_limited",
+	// shown as its status.
+	CredentialHealth func(tenant, id string, fingerprint int64) string
+	// Forget, when set, drops a deleted credential's plaintext from this
+	// replica's cache at once (the others drop it as they sync).
+	Forget func(tenant, id string)
 }
 
 // Admin serves the control plane's admin API.
 type Admin struct {
 	o AdminOptions
+	// verifies limits ?verify=true per tenant.
+	verifies verifyLimiter
 }
 
 // Route is one admin route: a net/http ServeMux pattern and its handler.
+// Tenant routes take tenant admin tokens, which their handlers confine to
+// their tenant (server.HandleAdminTenant); the others are the operator's
+// (server.HandleAdmin).
 type Route struct {
 	Pattern string
 	Handler http.Handler
+	Tenant  bool
 }
 
 // NewAdmin returns the admin API.
@@ -119,19 +157,29 @@ func NewAdmin(o AdminOptions) *Admin {
 // Routes returns the admin routes, for server.HandleAdmin.
 func (a *Admin) Routes() []Route {
 	h := func(f func(w http.ResponseWriter, r *http.Request)) http.Handler { return http.HandlerFunc(f) }
+	const tenant = true
 	return []Route{
-		{"GET /admin/v1/control-plane", h(a.status)},
-		{"GET /admin/v1/tenants", h(a.listTenants)},
-		{"POST /admin/v1/tenants", h(a.createTenant)},
-		{"GET /admin/v1/tenants/{id}", h(a.getTenant)},
-		{"PATCH /admin/v1/tenants/{id}", h(a.updateTenant)},
-		{"DELETE /admin/v1/tenants/{id}", h(a.deleteTenant)},
-		{"GET /admin/v1/tenants/{id}/keys", h(a.listKeys)},
-		{"POST /admin/v1/tenants/{id}/keys", h(a.createKey)},
-		{"GET /admin/v1/keys/{id}", h(a.getKey)},
-		{"PATCH /admin/v1/keys/{id}", h(a.updateKey)},
-		{"DELETE /admin/v1/keys/{id}", h(a.revokeKey)},
-		{"POST /admin/v1/keys/{id}/rotate", h(a.rotateKey)},
+		{"GET /admin/v1/control-plane", h(a.status), false},
+		{"GET /admin/v1/tenants", h(a.listTenants), tenant},
+		{"POST /admin/v1/tenants", h(a.createTenant), false},
+		{"GET /admin/v1/tenants/{id}", h(a.getTenant), tenant},
+		{"PATCH /admin/v1/tenants/{id}", h(a.updateTenant), false},
+		{"DELETE /admin/v1/tenants/{id}", h(a.deleteTenant), false},
+		{"GET /admin/v1/tenants/{id}/keys", h(a.listKeys), tenant},
+		{"POST /admin/v1/tenants/{id}/keys", h(a.createKey), tenant},
+		{"GET /admin/v1/keys/{id}", h(a.getKey), tenant},
+		{"PATCH /admin/v1/keys/{id}", h(a.updateKey), tenant},
+		{"DELETE /admin/v1/keys/{id}", h(a.revokeKey), tenant},
+		{"POST /admin/v1/keys/{id}/rotate", h(a.rotateKey), tenant},
+		{"GET /admin/v1/tenants/{id}/credentials", h(a.listCredentials), tenant},
+		{"POST /admin/v1/tenants/{id}/credentials", h(a.createCredential), tenant},
+		{"GET /admin/v1/tenants/{id}/credentials/{cred}", h(a.getCredential), tenant},
+		{"PUT /admin/v1/tenants/{id}/credentials/{cred}", h(a.replaceCredential), tenant},
+		{"DELETE /admin/v1/tenants/{id}/credentials/{cred}", h(a.deleteCredential), tenant},
+		{"POST /admin/v1/credentials/rewrap", h(a.rewrapCredentials), false},
+		{"GET /admin/v1/tenants/{id}/admin-tokens", h(a.listAdminTokens), tenant},
+		{"POST /admin/v1/tenants/{id}/admin-tokens", h(a.createAdminToken), false},
+		{"DELETE /admin/v1/tenants/{id}/admin-tokens/{tok}", h(a.revokeAdminToken), tenant},
 	}
 }
 
@@ -143,6 +191,9 @@ type tenantObject struct {
 	Policy    string        `json:"policy"`
 	RateLimit rateLimitJSON `json:"rate_limit"`
 	Budgets   []budgetJSON  `json:"budgets"`
+	// BYOK is the tenant's bring-your-own-key mode: off, preferred or
+	// required.
+	BYOK string `json:"byok"`
 	// Skipped is why the directory leaves a database tenant out, if it
 	// does (a reload made it collide or dangle).
 	Skipped   string     `json:"skipped,omitempty"`
@@ -211,7 +262,7 @@ func timePtr(t time.Time) *time.Time {
 func (a *Admin) dbTenantObject(t *Tenant) tenantObject {
 	o := tenantObject{
 		Object: "tenant", ID: t.ID, Source: auth.SourceDatabase, Policy: t.Policy,
-		RateLimit: rateLimitToJSON(t.RateLimit), Budgets: budgetsToJSON(t.Budgets),
+		RateLimit: rateLimitToJSON(t.RateLimit), Budgets: budgetsToJSON(t.Budgets), BYOK: byokMode(t.BYOK),
 		CreatedAt: timePtr(t.CreatedAt), UpdatedAt: timePtr(t.UpdatedAt), DeletedAt: timePtr(t.DeletedAt), Version: t.Version,
 	}
 	if !t.Deleted() && a.o.Directory != nil {
@@ -223,7 +274,7 @@ func (a *Admin) dbTenantObject(t *Tenant) tenantObject {
 // configTenantObject shows a config tenant.
 func configTenantObject(t *config.Tenant) tenantObject {
 	return tenantObject{Object: "tenant", ID: t.ID, Source: auth.SourceConfig, Policy: t.Policy,
-		RateLimit: rateLimitToJSON(t.RateLimit), Budgets: budgetsToJSON(t.Budgets)}
+		RateLimit: rateLimitToJSON(t.RateLimit), Budgets: budgetsToJSON(t.Budgets), BYOK: byokMode(t.BYOK)}
 }
 
 // dbKeyObject shows a database key.
@@ -671,6 +722,7 @@ type tenantBody struct {
 	Policy    string         `json:"policy"`
 	RateLimit *rateLimitJSON `json:"rate_limit"`
 	Budgets   []budgetJSON   `json:"budgets"`
+	BYOK      string         `json:"byok"`
 }
 
 // checkTenant applies the defaults to t and validates it against cfg;
@@ -689,6 +741,10 @@ func (a *Admin) listTenants(w http.ResponseWriter, r *http.Request) {
 	p, e := page(r)
 	if e != nil {
 		fail(w, r, "", *e)
+		return
+	}
+	if actor := server.ActorFrom(r.Context()); !actor.Operator() {
+		a.listOwnTenant(w, r, actor.TenantID, p)
 		return
 	}
 	cfg := a.o.Config()
@@ -718,6 +774,10 @@ func (a *Admin) listTenants(w http.ResponseWriter, r *http.Request) {
 
 func (a *Admin) getTenant(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !inScope(r, id) {
+		fail(w, r, "", storeError(r, ErrNotFound, "tenant"))
+		return
+	}
 	src, e := sourceParam(r)
 	if e != nil {
 		fail(w, r, "", *e)
@@ -758,7 +818,7 @@ func (a *Admin) createTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := a.o.Config()
-	t := Tenant{ID: body.ID, Policy: body.Policy}
+	t := Tenant{ID: body.ID, Policy: body.Policy, BYOK: body.BYOK}
 	if t.ID == "" {
 		var err error
 		if t.ID, err = randomID("t_"); err != nil {
@@ -799,7 +859,7 @@ func (a *Admin) createTenant(w http.ResponseWriter, r *http.Request) {
 }
 
 // tenantPatchFields are the fields a tenant patch may set.
-var tenantPatchFields = []string{"policy", "rate_limit", "budgets"}
+var tenantPatchFields = []string{"policy", "rate_limit", "budgets", "byok"}
 
 func (a *Admin) updateTenant(w http.ResponseWriter, r *http.Request) {
 	id, attrs := pathID(r, "tenant")
@@ -846,6 +906,14 @@ func (a *Admin) updateTenant(w http.ResponseWriter, r *http.Request) {
 					return e
 				}
 				t.RateLimit, burstSet = rl.config()
+			}
+		}
+		if v, ok := patch["byok"]; ok {
+			t.BYOK = ""
+			if !isNull(v) {
+				if e := field("byok", v, &t.BYOK); e != nil {
+					return e
+				}
 			}
 		}
 		if v, ok := patch["budgets"]; ok {
@@ -982,6 +1050,10 @@ func (a *Admin) tenantOf(ctx context.Context, r *http.Request, cfg *config.Confi
 
 func (a *Admin) listKeys(w http.ResponseWriter, r *http.Request) {
 	tenantID := r.PathValue("id")
+	if !inScope(r, tenantID) {
+		fail(w, r, "", storeError(r, ErrNotFound, "tenant"))
+		return
+	}
 	p, e := page(r)
 	if e != nil {
 		fail(w, r, "", *e)
@@ -1031,7 +1103,7 @@ func (a *Admin) getKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if src != sourceDatabase {
-		if t, k := configKey(a.o.Config(), id); k != nil {
+		if t, k := configKey(a.o.Config(), id); k != nil && inScope(r, t.ID) {
 			writeJSON(w, http.StatusOK, configKeyObject(t, k), 0)
 			return
 		}
@@ -1043,6 +1115,9 @@ func (a *Admin) getKey(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := storeCtx(r)
 	defer cancel()
 	k, err := a.o.Store.GetKey(ctx, id)
+	if err == nil && !inScope(r, k.TenantID) {
+		err = ErrNotFound
+	}
 	if err != nil {
 		fail(w, r, "", storeError(r, err, "key"))
 		return
@@ -1061,6 +1136,10 @@ func newKey() (plaintext string, k Key, err error) {
 
 func (a *Admin) createKey(w http.ResponseWriter, r *http.Request) {
 	tenantID, attrs := pathID(r, "tenant")
+	if !inScope(r, tenantID) {
+		fail(w, r, auditKeyCreate, storeError(r, ErrNotFound, "tenant"))
+		return
+	}
 	if a.o.Store == nil {
 		fail(w, r, auditKeyCreate, disabled, attrs...)
 		return
@@ -1071,6 +1150,10 @@ func (a *Admin) createKey(w http.ResponseWriter, r *http.Request) {
 	}
 	var body keyBody
 	if e := decodeBody(w, r, &body); e != nil {
+		fail(w, r, auditKeyCreate, *e, attrs...)
+		return
+	}
+	if e := tenantKeyFields(r, body.Tags != nil, body.Policy != "", body.RateLimit != nil); e != nil {
 		fail(w, r, auditKeyCreate, *e, attrs...)
 		return
 	}
@@ -1185,6 +1268,10 @@ func (a *Admin) updateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := a.o.Config()
+	if e := a.keyInScope(r, id); e != nil {
+		fail(w, r, auditKeyUpdate, *e, attrs...)
+		return
+	}
 	if e := a.keyTarget(r, cfg, id); e != nil {
 		fail(w, r, auditKeyUpdate, *e, attrs...)
 		return
@@ -1204,8 +1291,18 @@ func (a *Admin) updateKey(w http.ResponseWriter, r *http.Request) {
 	// The key's tenant, whose settings the key is validated with. A key
 	// never changes tenant.
 	cur, err := a.o.Store.GetKey(ctx, id)
+	if err == nil && !inScope(r, cur.TenantID) {
+		err = ErrNotFound
+	}
 	if err != nil {
 		a.failWrite(w, r, auditKeyUpdate, err, "key", attrs)
+		return
+	}
+	_, hasTags := patch["tags"]
+	_, hasPolicy := patch["policy"]
+	_, hasRate := patch["rate_limit"]
+	if e := tenantKeyFields(r, hasTags, hasPolicy, hasRate); e != nil {
+		fail(w, r, auditKeyUpdate, *e, attrs...)
 		return
 	}
 	tenant, err := a.o.Store.GetTenant(ctx, cur.TenantID)
@@ -1280,6 +1377,10 @@ func (a *Admin) revokeKey(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, auditKeyRevoke, *e, attrs...)
 		return
 	}
+	if e := a.keyInScope(r, id); e != nil {
+		fail(w, r, auditKeyRevoke, *e, attrs...)
+		return
+	}
 	if e := a.keyTarget(r, a.o.Config(), id); e != nil {
 		fail(w, r, auditKeyRevoke, *e, attrs...)
 		return
@@ -1308,6 +1409,10 @@ func (a *Admin) rotateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e := a.writable(); e != nil {
+		fail(w, r, auditKeyRotate, *e, attrs...)
+		return
+	}
+	if e := a.keyInScope(r, id); e != nil {
 		fail(w, r, auditKeyRotate, *e, attrs...)
 		return
 	}

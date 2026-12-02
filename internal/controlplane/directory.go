@@ -17,12 +17,16 @@ import (
 
 // Data is the database part of a directory: the active tenants and keys
 // (neither deleted nor revoked; expired keys included, since an expiry can
-// be changed), by id, and the highest version applied. A Syncer never
-// modifies a Data it has published.
+// be changed), credentials (by Credential.Key, "<tenant>/<id>") and tenant
+// admin tokens, by id, and the highest
+// version applied. A credential is held sealed, never in plaintext. A
+// Syncer never modifies a Data it has published.
 type Data struct {
-	Version int64
-	Tenants map[string]*Tenant
-	Keys    map[string]*Key
+	Version     int64
+	Tenants     map[string]*Tenant
+	Keys        map[string]*Key
+	Credentials map[string]*Credential
+	AdminTokens map[string]*AdminToken
 }
 
 // entry is one key of a directory.
@@ -48,6 +52,10 @@ type Directory struct {
 	// dbTenants marks the tenants that come from the database.
 	dbTenants map[string]bool
 	scopes    []budget.Scope
+	// creds holds the database tenants' credentials, sealed, by tenant
+	// and provider; adminTokens their admin tokens by hash.
+	creds       map[string]map[string]*Credential
+	adminTokens map[[sha256.Size]byte]*adminEntry
 
 	version int64
 	// lastSync is the Unix time in nanoseconds of the Syncer's last
@@ -244,6 +252,7 @@ func Build(o BuildOptions) *Directory {
 		d.dbTenants[id] = true
 	}
 	d.counts.dbTenants = len(dbTenants)
+	d.indexBYOK(o.Data, dbTenants)
 	return d.finish(o)
 }
 

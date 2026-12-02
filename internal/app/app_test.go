@@ -450,7 +450,7 @@ func TestAPIRequestsCounted(t *testing.T) {
 	for _, want := range []string{
 		`switchyard_requests_total{endpoint="/v1/chat/completions",status_class="4xx"} 4`,
 		`switchyard_request_duration_seconds_count{endpoint="/v1/chat/completions",stream="false"} 4`,
-		`switchyard_circuit_state{deployment="gpt-5-mini@openai"} 0`,
+		`switchyard_circuit_state{deployment="gpt-5-mini@openai",scope="deployment"} 0`,
 		`switchyard_provider_in_flight{provider="openai"} 0`,
 	} {
 		if !strings.Contains(string(metrics), want) {

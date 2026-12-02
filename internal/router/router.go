@@ -200,6 +200,11 @@ type Input struct {
 	// returns the reason, or "" to keep the deployment. It runs before
 	// every other filter.
 	Keep func(d *catalog.Deployment) string
+	// TenantKey, if set, reports whether the request would call d with a
+	// tenant's own key (bring your own key): the operator key's rate-limit
+	// cooldown and refusals do not apply to it (health.SkipFor). Nil means
+	// the operator's key everywhere.
+	TenantKey func(d *catalog.Deployment) bool
 	// Downgrade, if set, explains a budget soft-threshold profile
 	// downgrade; it is copied to Explanation.Downgrade.
 	Downgrade string
@@ -485,7 +490,7 @@ func (r *Router) Decide(in Input) (Decision, error) {
 		if !c.hard {
 			continue
 		}
-		if reason := healthReason(x); reason != "" {
+		if reason := healthReason(x, in.TenantKey != nil && in.TenantKey(x.d)); reason != "" {
 			c.reason, c.hard = reason, false
 			anyHealthOnly = true
 		}
@@ -863,10 +868,11 @@ func CostCapReason(pol *policy.Effective, d *catalog.Deployment, estIn, estOut i
 	return capReason(d.Pricing.Known, cost, capFemto, capKind+" "+capFemto.String()+" USD")
 }
 
-// healthReason returns why x cannot take a new request now, or "".
-func healthReason(x *dep) string {
+// healthReason returns why x cannot take a new request now, or "": with
+// tenantKey, for a call with a tenant's own key.
+func healthReason(x *dep, tenantKey bool) string {
 	if x.health != nil {
-		if reason := x.health.Skip(); reason != "" {
+		if reason := x.health.SkipFor(tenantKey); reason != "" {
 			return reason
 		}
 	}

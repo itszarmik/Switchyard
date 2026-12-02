@@ -120,10 +120,15 @@ relies on: the listener ports and a catalog for the default include.
 
 {{/*
 switchyard.checkNoLiteralSecrets stops rendering when a secret field of
-the merged config (the gateway's Secret-typed fields) holds a literal
+the merged config (the gateway's Secret-typed fields: the admin token,
+storage URLs, provider keys, tenants' credentials, and the KMS's Vault
+token and local keys) holds a literal
 value: the config is a ConfigMap, which anyone who may read ConfigMaps in
 the namespace can read. Each must be exactly one reference: ${VAR},
-${VAR:-default} or ${file:PATH}. The tracing endpoint is usually a plain
+${VAR:-} (an empty default) or ${file:PATH}: a non-empty default would
+put a literal secret in the ConfigMap (the storage URLs may default to a
+URL or DSN without credentials: no user:password@, and no password,
+sslpassword or sslkey parameter). The tracing endpoint is usually a plain
 URL, so only a password in it is refused. The messages name the field,
 never its value. Called with the merged config.
 */}}
@@ -136,9 +141,28 @@ never its value. Called with the merged config.
 {{- range $i, $p := get . "providers" | default list }}
 {{- $_ := set $fields (printf "providers[%d].api_key (provider %s)" $i (toString (get $p "id"))) (get $p "api_key") }}
 {{- end }}
+{{- range $i, $t := get . "tenants" | default list }}
+{{- range $prov, $v := (get $t "credentials" | default dict) }}
+{{- $_ := set $fields (printf "tenants[%d].credentials.%s (tenant %s)" $i $prov (toString (get $t "id"))) $v }}
+{{- end }}
+{{- end }}
+{{- $kms := dig "control_plane" "credentials" "kms" dict . }}
+{{- $_ := set $fields "control_plane.credentials.kms.vault.token" (dig "vault" "token" "" $kms) }}
+{{- range $i, $k := dig "local" "keys" list $kms }}
+{{- $_ := set $fields (printf "control_plane.credentials.kms.local.keys[%d].key (key %s)" $i (toString (get $k "id"))) (get $k "key") }}
+{{- end }}
 {{- range $path := keys $fields | sortAlpha }}
 {{- $v := get $fields $path }}
-{{- if and (not (kindIs "invalid" $v)) (toString $v) (not (regexMatch "^\\$\\{([A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?|file:[^}]+)\\}$" (toString $v))) }}
+{{- $ref := "^\\$\\{([A-Za-z_][A-Za-z0-9_]*(:-)?|file:[^}]+)\\}$" }}
+{{- $literal := false }}
+{{- if has $path (list "storage.ledger.dsn" "storage.redis.cache_url" "storage.redis.state_url") }}
+{{- /* A URL may default to one without credentials: no user:password@,
+       and no password, sslpassword or sslkey parameter, in a URL's query
+       or a key/value DSN. */}}
+{{- $ref = "^\\$\\{([A-Za-z_][A-Za-z0-9_]*(:-([^}:@/]*://)?[^}@]*)?|file:[^}]+)\\}$" }}
+{{- $literal = regexMatch "(?i)^\\$\\{[A-Za-z_][A-Za-z0-9_]*:-.*(password|sslkey)\\s*=" (toString $v) }}
+{{- end }}
+{{- if and (not (kindIs "invalid" $v)) (toString $v) (or $literal (not (regexMatch $ref (toString $v)))) }}
 {{- fail (printf "config.%s is a literal value: write it as one reference to a Secret key, such as ${OPENAI_API_KEY}, and put the value in secrets.env (or your existingSecret). The config is a ConfigMap, readable by anyone who can read ConfigMaps in the namespace" $path) }}
 {{- end }}
 {{- end }}

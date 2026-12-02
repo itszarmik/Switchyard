@@ -41,10 +41,15 @@ func (r *recorder) add(s string) {
 	r.events = append(r.events, s)
 	r.mu.Unlock()
 }
-func (r *recorder) Transition(d string, to State) { r.add(d + "->" + to.String()) }
-func (r *recorder) Cooldown(d string)             { r.add("cooldown " + d) }
-func (r *recorder) Saturated(p string)            { r.add("saturated " + p) }
-func (r *recorder) BudgetExhausted(d string)      { r.add("budget " + d) }
+func (r *recorder) Transition(d string, s Scope, to State) {
+	if s != ScopeDeployment {
+		d += " " + s.String()
+	}
+	r.add(d + "->" + to.String())
+}
+func (r *recorder) Cooldown(d string)        { r.add("cooldown " + d) }
+func (r *recorder) Saturated(p string)       { r.add("saturated " + p) }
+func (r *recorder) BudgetExhausted(d string) { r.add("budget " + d) }
 
 func (r *recorder) list() []string {
 	r.mu.Lock()
@@ -88,7 +93,7 @@ func TestBreakerConsecutiveFailures(t *testing.T) {
 	if d.State() != StateClosed {
 		t.Fatalf("state %s after 2 failures in a row", d.State())
 	}
-	attempt(t, d, providers.KindAuth)
+	attempt(t, d, providers.KindServerError)
 	if d.State() != StateOpen {
 		t.Fatalf("state %s after 3 failures in a row, want open", d.State())
 	}

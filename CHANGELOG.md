@@ -4,6 +4,120 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
+## Unreleased
+
+Bring your own key: tenants pay their providers directly with their own
+API keys, sealed under a KMS, and manage them with tenant-scoped admin
+tokens.
+
+### Tenant credentials (P16)
+
+- Tenants get a `byok` mode, `off` (default), `preferred` or `required`,
+  in the configuration (`tenants[].byok`) and on database tenants (admin
+  API `byok`, migration 0007 `cp_tenants.byok`). With a credential for a
+  provider, the tenant's attempts on that provider's deployments carry its
+  own key; `required` routes only to providers it has one for. A
+  credential that cannot be used makes its provider ineligible for the
+  request: never a silent fallback to the operator's key.
+- Configuration tenants declare credentials as secrets
+  (`tenants[].credentials: {<provider id>: ${VAR}}`). Database tenants'
+  are stored through the admin API, sealed: AES-256-GCM under a fresh data
+  key per credential, bound to tenant, credential id and provider, the data
+  key wrapped by a KMS (`control_plane.credentials.kms`): `local`, `vault`
+  (Transit), `aws` (KMS, Signature V4 in-house, environment or EKS web
+  identity credentials) or `gcp` (Cloud KMS, metadata server or
+  service-account key file). No new dependencies. Migration 0007 adds
+  `cp_credentials` (ciphertext, nonce, wrapped key, backend, key id, hint;
+  at most one active per tenant and provider).
+- A per-replica `CredentialResolver` decrypts on first use and caches the
+  plaintext for `control_plane.credentials.cache_ttl` (10m), one KMS call
+  per credential per burst, failures remembered for 10s; a cached
+  credential keeps working through a KMS outage (for up to one more TTL).
+- Health is per key: a tenant key's 401/402 (the whole key), 403 or 404
+  (that model only: a 404 to a tenant's key is a model its organization
+  may not use) or 429 goes to that credential's own state
+  (`recheck_interval`, 5m, then one attempt; or the cooldown), and the
+  operator key's refusals and 429s keep the deployment out for the
+  operator's key only. Auth failures no longer count toward the shared
+  breaker, which only key-independent failures (5xx, timeouts, connection
+  errors) feed. A deployment refused the operator's key
+  `breaker.consecutive_failures` times in a row opens its operator-key
+  circuit: out for the operator's key for `breaker.open_for`, then
+  half-open with `breaker.half_open_probes` probes (`operator_key` in
+  `/admin/v1/providers`; `switchyard_circuit_state` and
+  `switchyard_circuit_transitions_total` gain a `scope` label,
+  `deployment` or `operator_key`). `SwitchyardCircuitBreakerOpen` watches
+  `scope="deployment"`, and `SwitchyardUpstreamAuthFailures` now counts
+  the operator's key only
+  (`switchyard_credential_attempts_total{credential="operator"}`), so a
+  tenant's refused key no longer pages. `switchyard_upstream_requests_total`
+  gains a `credential` label (`operator` or `tenant`), and
+  `SwitchyardProviderErrorRateHigh` counts `auth`, `rate_limited` and
+  `not_found` for the operator's key only (5xx, timeouts and connection errors for both);
+  dashboards or rules that match its series by their full label set need
+  the new label. A tenant credential's health is
+  kept under its key's payload: a rewrap keeps it, a replaced key starts
+  afresh; a rejected credential gets exactly one probe per recheck
+  interval. The tenant gets `tenant_credential_rejected`
+  (400) or `tenant_credential_rate_limited` (429, `Retry-After` its
+  remaining cooldown); `credential_unavailable` (503, saying why) when its
+  only eligible credentials cannot be decrypted.
+- Credential ids are unique per tenant; `operator` and ids starting with
+  `config` are reserved; keys are 16 to 4096 characters; `?verify=true`
+  is limited to 5 a minute per tenant on each replica, counted only when
+  the provider is called; tenant tokens do not see the KMS key id.
+- KMS: Cloud KMS tokens and AWS temporary credentials the KMS refuses as
+  invalid or expired are fetched again at once; after an
+  `AccessDeniedException` with temporary credentials the role is assumed
+  again at most once a minute (so IAM "revoke active sessions" recovers
+  without a restart); aliases are refused in `aws.previous_key_ids`; AWS and Cloud KMS unwrap only with the configured key or
+  `previous_key_ids`, and, with an AWS alias `key_id`, any key of the
+  alias's account and region, so re-pointing the alias keeps existing
+  credentials working and the rewrap moves them; plain http to a remote KMS needs
+  `insecure_http: true`; AWS China regions get `.amazonaws.com.cn`
+  endpoints; decrypted credentials leave memory after their TTL on idle
+  replicas too, when deleted or replaced through any replica, and after a
+  version regression; a synced rewrap keeps them (no KMS call).
+- Admin API: `GET`/`POST /admin/v1/tenants/{id}/credentials`,
+  `GET`/`PUT`/`DELETE …/credentials/{cred}` (with `?verify=true`, a cheap
+  authenticated call to the provider before storing), and
+  `POST /admin/v1/credentials/rewrap` (moves every credential to the
+  KMS's active key, idempotent, paged). Keys are never returned or logged,
+  only a four-character hint.
+- Accounting: usage events and the ledger (migration 0007,
+  `usage_events.credential`) record who paid, `operator` or the credential
+  as `<tenant>/<id>` (`<tenant>/config:<provider>` for a configuration
+  credential), with another payer's share of a request's overhead in a
+  separate overhead-only row (`usage_events.overhead_only`, carrying the
+  request's status, cache status and category); shadow and judge cost is
+  always the operator's (on the request's row, or its operator
+  overhead-only row when a tenant's key paid); usage reports
+  take `group_by=credential`; explain shows each candidate's
+  `credential` (`operator` or `tenant`) and the BYOK exclusions
+  (`byok_required`, `credential_unavailable`, `credential_rejected`,
+  `credential_rate_limited`). Budgets count the cost either way.
+- Shadow sampling and the judge skip `required` tenants (they use the
+  operator's keys).
+- Metrics: `switchyard_kms_requests_total`, `_kms_request_duration_seconds`,
+  `_credential_resolutions_total`, `_credential_cache_entries`,
+  `_credential_ineligible_total`, `_credential_attempts_total`.
+
+### Tenant-scoped admin tokens (P16)
+
+- `POST /admin/v1/tenants/{id}/admin-tokens` (operator only) creates a
+  `sya_…` token, returned once and stored hashed with a hint and an
+  optional expiry; `GET …/admin-tokens` and
+  `DELETE …/admin-tokens/{tok}` list and revoke (a tenant token may too,
+  for its own tenant). Synced like keys: revocation and expiry apply on
+  every replica within the sync interval.
+- Default-deny authorization: a tenant token reaches only its own tenant's
+  keys (without tags, policy or rate limit), credentials, tokens, usage
+  report and cache purge; every operator route answers 403
+  `forbidden_scope`; another tenant's objects 404. Audit lines carry the
+  `actor` (`operator` or the token id).
+- The log scrubber also matches `sya_` tokens, Vault tokens and Google
+  access tokens.
+
 ## v0.8.0 (2026-12-01)
 
 Cuts tail latency: hedged requests, and streaming requests coalesced like

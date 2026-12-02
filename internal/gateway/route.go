@@ -153,7 +153,7 @@ type plan struct {
 // plan.exclusions or in the error.
 //
 // The plan is built into p, which the request's record holds.
-func (g *snapshot) buildPlan(p *plan, res catalog.Resolution, required schema.CapabilitySet, estIn, estOut int64, keep filter) *Error {
+func (g *snapshot) buildPlan(p *plan, res catalog.Resolution, required schema.CapabilitySet, estIn, estOut int64, keep filter, byok *byokState) *Error {
 	// Candidates excluded before the catalog's filters. The candidate
 	// list is copied only when one is.
 	var pre []catalog.Exclusion
@@ -185,6 +185,9 @@ func (g *snapshot) buildPlan(p *plan, res catalog.Resolution, required schema.Ca
 			return &Error{Status: http.StatusInternalServerError, Type: apierror.TypeServer, Code: "internal_error", Message: "Could not choose a deployment."}
 		}
 		p.exclusions = merge(res.Candidates, pre, ne.Exclusions)
+		if e := credentialAnswer(res.Model.ID, p.exclusions, byok); e != nil {
+			return e
+		}
 		return noEligibleModel(res.Model.ID, p.exclusions)
 	}
 
@@ -195,7 +198,7 @@ func (g *snapshot) buildPlan(p *plan, res catalog.Resolution, required schema.Ca
 	var skipped []catalog.Exclusion
 	for i, c := range ranking.Candidates {
 		h, pv := g.deps[c.Deployment.ID], g.provs[c.Deployment.Provider]
-		reason := h.Skip()
+		reason := h.SkipFor(byok.usesTenantKey(c.Deployment))
 		if reason == "" && pv.IsSaturated() {
 			reason = "provider at max_concurrency " + strconv.Itoa(pv.Max())
 		}

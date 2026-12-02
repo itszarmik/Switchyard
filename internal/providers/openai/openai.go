@@ -100,6 +100,9 @@ type Adapter struct {
 	responses   string // responses
 	embeddings  string // embeddings
 	apiKey      string
+	// operatorKey is the provider's configured key on a view made for a
+	// tenant's key (withKey), or "".
+	operatorKey string
 	forward     []string
 	timeouts    timeouts
 	client      *http.Client
@@ -187,23 +190,27 @@ func (a *Adapter) CloseIdleConnections() { a.client.CloseIdleConnections() }
 // cache_control markers removed unless the provider sets
 // forward_cache_control (see withoutCacheControl).
 func (a *Adapter) Chat(ctx context.Context, req *providers.Request) (*providers.Response, error) {
+	a = a.withKey(req.APIKey)
 	return a.post(ctx, a.endpoint, a.outgoing(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header, maxResponseBytes, chatUsage)
 }
 
 // ChatStream implements providers.Adapter. first_token bounds the wait for
 // the first event, idle each gap between events, and total the whole call.
 func (a *Adapter) ChatStream(ctx context.Context, req *providers.Request) (providers.Stream, error) {
+	a = a.withKey(req.APIKey)
 	return a.stream(ctx, a.endpoint, a.outgoing(req.Chat).EncodeFor(req.UpstreamModel, !req.NoStreamUsage), req.Header, false)
 }
 
 // Completion implements providers.Completer: POST {base_url}/completions,
 // forwarded losslessly as Chat is.
 func (a *Adapter) Completion(ctx context.Context, req *providers.CompletionRequest) (*providers.Response, error) {
+	a = a.withKey(req.APIKey)
 	return a.post(ctx, a.completions, req.Completion.Encode(req.UpstreamModel, !req.NoStreamUsage), req.Header, maxResponseBytes, chatUsage)
 }
 
 // CompletionStream implements providers.Completer.
 func (a *Adapter) CompletionStream(ctx context.Context, req *providers.CompletionRequest) (providers.Stream, error) {
+	a = a.withKey(req.APIKey)
 	return a.stream(ctx, a.completions, req.Completion.Encode(req.UpstreamModel, !req.NoStreamUsage), req.Header, false)
 }
 
@@ -212,18 +219,21 @@ func (a *Adapter) CompletionStream(ctx context.Context, req *providers.Completio
 // schema.ResponsesRequest.Encode), and cache_control markers removed
 // unless the provider sets forward_cache_control.
 func (a *Adapter) Responses(ctx context.Context, req *providers.ResponsesRequest) (*providers.Response, error) {
+	a = a.withKey(req.APIKey)
 	return a.post(ctx, a.responses, a.outgoingResponses(req.Responses).Encode(req.UpstreamModel), req.Header, maxResponseBytes, schema.ResponseUsageOf)
 }
 
 // ResponsesStream implements providers.Responder. The timeouts apply as
 // for ChatStream; every event counts as one.
 func (a *Adapter) ResponsesStream(ctx context.Context, req *providers.ResponsesRequest) (providers.Stream, error) {
+	a = a.withKey(req.APIKey)
 	return a.stream(ctx, a.responses, a.outgoingResponses(req.Responses).Encode(req.UpstreamModel), req.Header, true)
 }
 
 // Embed implements providers.Embedder: POST {base_url}/embeddings,
 // forwarded losslessly with the model replaced.
 func (a *Adapter) Embed(ctx context.Context, req *providers.EmbedRequest) (*providers.Response, error) {
+	a = a.withKey(req.APIKey)
 	return a.post(ctx, a.embeddings, req.Embedding.Encode(req.UpstreamModel), req.Header, maxEmbeddingResponseBytes, chatUsage)
 }
 
@@ -515,9 +525,11 @@ func (a *Adapter) requestID(h http.Header) string {
 	return rid
 }
 
-// containsKey reports whether b contains the provider's API key.
+// containsKey reports whether b contains the provider's API key, or, for
+// a request with a tenant's key (see withKey), either key.
 func (a *Adapter) containsKey(b []byte) bool {
-	return a.apiKey != "" && bytes.Contains(b, []byte(a.apiKey))
+	return a.apiKey != "" && bytes.Contains(b, []byte(a.apiKey)) ||
+		a.operatorKey != "" && bytes.Contains(b, []byte(a.operatorKey))
 }
 
 // retryAfter parses Retry-After (delay seconds or an HTTP date), falling

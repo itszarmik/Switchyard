@@ -11,17 +11,17 @@ tests:
   # healthy, and a low-traffic provider with one failure stays quiet.
   - interval: 1m
     input_series:
-      - series: 'switchyard_upstream_requests_total{provider="openai",model="gpt-6-luna",outcome="ok"}'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="openai",model="gpt-6-luna",outcome="ok"}'
         values: '0+9x20'
-      - series: 'switchyard_upstream_requests_total{provider="openai",model="gpt-6-luna",outcome="server_error"}'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="openai",model="gpt-6-luna",outcome="server_error"}'
         values: '0+1x20'
-      - series: 'switchyard_upstream_requests_total{provider="anthropic",model="claude-haiku-5-5",outcome="ok"}'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="anthropic",model="claude-haiku-5-5",outcome="ok"}'
         values: '0+10x20'
-      - series: 'switchyard_upstream_requests_total{provider="anthropic",model="claude-haiku-5-5",outcome="client_error"}'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="anthropic",model="claude-haiku-5-5",outcome="client_error"}'
         values: '0+5x20'
-      - series: 'switchyard_upstream_requests_total{provider="together",model="qwen3.5-9b",outcome="ok"}'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="together",model="qwen3.5-9b",outcome="ok"}'
         values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1'
-      - series: 'switchyard_upstream_requests_total{provider="together",model="qwen3.5-9b",outcome="timeout"}'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="together",model="qwen3.5-9b",outcome="timeout"}'
         values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1'
     alert_rule_test:
       - eval_time: 3m
@@ -39,6 +39,84 @@ tests:
       - eval_time: 15m
         alertname: SwitchyardUpstreamAuthFailures
 
+  # A tenant's own key at mistral is rate-limited and refused (20 % of
+  # attempts): its account's matter, no provider alert. The operator's
+  # key at groq gets 429s on 10 %: the alert fires for groq only.
+  - interval: 1m
+    input_series:
+      - series: 'switchyard_upstream_requests_total{credential="tenant",provider="mistral",model="m",outcome="ok"}'
+        values: '0+8x20'
+      - series: 'switchyard_upstream_requests_total{credential="tenant",provider="mistral",model="m",outcome="rate_limited"}'
+        values: '0+1x20'
+      - series: 'switchyard_upstream_requests_total{credential="tenant",provider="mistral",model="m",outcome="auth"}'
+        values: '0+1x20'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="groq",model="g",outcome="ok"}'
+        values: '0+9x20'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="groq",model="g",outcome="rate_limited"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SwitchyardProviderErrorRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              provider: groq
+            exp_annotations:
+              summary: "Provider groq: 10% of upstream attempts fail"
+              description: "More than 5% of attempts to groq have failed for 5 minutes. Requests fall back to other deployments while any remain; see switchyard_upstream_requests_total by outcome."
+              runbook_url: "https://github.com/itszarmik/Switchyard/blob/main/docs/runbook.md#provider-outage-and-open-breakers"
+
+  # A tenant's own key whose organization may not use the model gets 404
+  # model_not_found on every attempt at openai (P16 review B40): key-scoped,
+  # like its 401s and 429s, so no provider alert. The operator's key's 404s
+  # at cohere (a model the provider withdrew) do fire.
+  - interval: 1m
+    input_series:
+      - series: 'switchyard_upstream_requests_total{credential="tenant",provider="openai",model="m",outcome="ok"}'
+        values: '0+10x20'
+      - series: 'switchyard_upstream_requests_total{credential="tenant",provider="openai",model="m",outcome="not_found"}'
+        values: '0+2x20'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="cohere",model="c",outcome="ok"}'
+        values: '0+9x20'
+      - series: 'switchyard_upstream_requests_total{credential="operator",provider="cohere",model="c",outcome="not_found"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SwitchyardProviderErrorRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              provider: cohere
+            exp_annotations:
+              summary: "Provider cohere: 10% of upstream attempts fail"
+              description: "More than 5% of attempts to cohere have failed for 5 minutes. Requests fall back to other deployments while any remain; see switchyard_upstream_requests_total by outcome."
+              runbook_url: "https://github.com/itszarmik/Switchyard/blob/main/docs/runbook.md#provider-outage-and-open-breakers"
+
+  # The provider refuses the operator's key for openai: the alert fires.
+  # Refusals of a tenant's own key (bring your own key) at anthropic are
+  # the tenant's to fix and stay quiet.
+  - interval: 1m
+    input_series:
+      - series: 'switchyard_credential_attempts_total{provider="openai",credential="operator",outcome="auth"}'
+        values: '0 0 0 1 2 3 4 5 6 7 8'
+      - series: 'switchyard_credential_attempts_total{provider="anthropic",credential="tenant",outcome="auth"}'
+        values: '0+3x10'
+      - series: 'switchyard_credential_attempts_total{provider="anthropic",credential="operator",outcome="rate_limited"}'
+        values: '0+3x10'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SwitchyardUpstreamAuthFailures
+      - eval_time: 6m
+        alertname: SwitchyardUpstreamAuthFailures
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              provider: openai
+            exp_annotations:
+              summary: "Provider openai rejects the configured API key"
+              description: "Calls to openai fail with 401 or 403 and fall back to other providers. The key is missing, wrong, revoked or out of credit."
+              runbook_url: "https://github.com/itszarmik/Switchyard/blob/main/docs/runbook.md#provider-key-rejected"
+
   # A breaker that alternates between open and half-open (its probes keep
   # failing) fires; one that closed again after 3 minutes does not, and
   # neither does one that tripped and then got no traffic: it turns
@@ -46,12 +124,15 @@ tests:
   # request can close it.
   - interval: 1m
     input_series:
-      - series: 'switchyard_circuit_state{deployment="gpt-6-luna@openai"}'
+      - series: 'switchyard_circuit_state{deployment="gpt-6-luna@openai",scope="deployment"}'
         values: '2 2 1 2 1 2 2 1 2 2 1 2 1 2 2 1 2 2 1 2 2'
-      - series: 'switchyard_circuit_state{deployment="claude-haiku-5-5@anthropic"}'
+      - series: 'switchyard_circuit_state{deployment="claude-haiku-5-5@anthropic",scope="deployment"}'
         values: '2 2 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
-      - series: 'switchyard_circuit_state{deployment="qwen3.5-9b@together"}'
+      - series: 'switchyard_circuit_state{deployment="qwen3.5-9b@together",scope="deployment"}'
         values: '2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      # The operator key's circuit is not the deployment's breaker.
+      - series: 'switchyard_circuit_state{deployment="claude-haiku-5-5@anthropic",scope="operator_key"}'
+        values: '2 2 1 2 1 2 2 1 2 2 1 2 1 2 2 1 2 2 1 2 2'
     alert_rule_test:
       - eval_time: 4m
         alertname: SwitchyardCircuitBreakerOpen
@@ -61,6 +142,7 @@ tests:
           - exp_labels:
               severity: warning
               deployment: gpt-6-luna@openai
+              scope: deployment
             exp_annotations:
               summary: "Circuit breaker for gpt-6-luna@openai keeps opening"
               description: "The deployment gpt-6-luna@openai has been open (routed around) at least once in every 3 minutes for 5 minutes: its half-open probes keep failing. Its traffic goes to the next deployment in each plan. A breaker that tripped and then saw no traffic shows half-open and does not alert."
@@ -71,6 +153,7 @@ tests:
           - exp_labels:
               severity: warning
               deployment: gpt-6-luna@openai
+              scope: deployment
             exp_annotations:
               summary: "Circuit breaker for gpt-6-luna@openai keeps opening"
               description: "The deployment gpt-6-luna@openai has been open (routed around) at least once in every 3 minutes for 5 minutes: its half-open probes keep failing. Its traffic goes to the next deployment in each plan. A breaker that tripped and then saw no traffic shows half-open and does not alert."

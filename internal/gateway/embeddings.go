@@ -81,7 +81,7 @@ func (g *snapshot) Embeddings(ctx context.Context, ex Exchange) {
 	// largest input's.
 	_, span = tracing.Start(ctx, tracing.SpanRoute)
 	e = g.buildPlan(&rec.plan, res, schema.CapabilitySet{}, req.LargestInputTokens(res.Model.TokenRatio), 0,
-		func(d *catalog.Deployment) string {
+		withByok(func(d *catalog.Deployment) string {
 			if _, ok := g.adapters[d.Provider].(providers.Embedder); !ok {
 				return reasonNoEmbeddings
 			}
@@ -89,7 +89,7 @@ func (g *snapshot) Embeddings(ctx context.Context, ex Exchange) {
 				return reason
 			}
 			return router.CostCapReason(&eff, d, estIn, 0)
-		})
+		}, rec.byok), rec.byok)
 	span.End()
 	rec.excluded = len(rec.plan.exclusions)
 	if e != nil {
@@ -99,7 +99,7 @@ func (g *snapshot) Embeddings(ctx context.Context, ex Exchange) {
 	g.execute(ctx, ex, rec, func(e *planEntry) staged {
 		d := e.d
 		embedder := g.adapters[d.Provider].(providers.Embedder)
-		ereq := &providers.EmbedRequest{Embedding: req, UpstreamModel: d.UpstreamModel, Header: ex.Header()}
+		ereq := &providers.EmbedRequest{Embedding: req, UpstreamModel: d.UpstreamModel, Header: ex.Header(), APIKey: rec.byok.keyFor(d)}
 		return staged{provider: d.Provider, call: func(ctx context.Context) (*providers.Response, error) {
 			return embedder.Embed(ctx, ereq)
 		}}

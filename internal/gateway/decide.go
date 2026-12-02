@@ -75,6 +75,9 @@ type routeRequest struct {
 	stream    bool
 	// keep, if set, excludes deployments this endpoint cannot use.
 	keep func(d *catalog.Deployment) string
+	// byok is the caller's own provider keys, or nil: their filter runs
+	// after keep.
+	byok *byokState
 	// extra, if set, gives the capabilities deployments have for this
 	// endpoint beyond their catalog lists (router.Input.Extra): only the
 	// Responses API sets it.
@@ -265,12 +268,15 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 		Assessment:           rt.assessment,
 		Policy:               rt.eff,
 		BudgetRemainingMicro: remaining,
-		Keep:                 g.keeper(rr.keep),
+		Keep:                 g.keeper(rr.keep, rr.byok),
 		Extra:                rr.extra,
 		Downgrade:            downgrade,
 	}
 	affinityInput(&in, &rt.pc, rr.chat)
-	full, ferr := g.decide(in)
+	if rr.byok != nil {
+		in.TenantKey = rr.byok.usesTenantKey
+	}
+	full, ferr := g.decide(in, rr.byok)
 	rt.full = full
 	rt.fullOK = ferr == nil
 	if !rr.dryRun {
@@ -305,7 +311,7 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 	// without the prompt cache, while its breakpoints still cost writes.
 	in.Affinity = nil
 	var serr *Error
-	rt.pinned, serr = g.decide(in)
+	rt.pinned, serr = g.decide(in, rr.byok)
 	rt.served = &rt.pinned
 	if serr != nil {
 		return rt, serr
@@ -318,7 +324,7 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 // candidate, it decides again without it, so that the budget admission
 // answers 429 budget_exceeded rather than 400 no_eligible_model: the
 // remaining budget only steers the choice toward what fits.
-func (g *snapshot) decide(in router.Input) (router.Decision, *Error) {
+func (g *snapshot) decide(in router.Input, byok *byokState) (router.Decision, *Error) {
 	dec, err := g.router.Decide(in)
 	var ne *catalog.NoEligibleError
 	if errors.As(err, &ne) && in.BudgetRemainingMicro >= 0 {
@@ -329,6 +335,9 @@ func (g *snapshot) decide(in router.Input) (router.Decision, *Error) {
 	}
 	switch {
 	case errors.As(err, &ne):
+		if e := credentialAnswer(ne.Model, ne.Exclusions, byok); e != nil {
+			return dec, e
+		}
 		return dec, noEligibleModel(ne.Model, ne.Exclusions)
 	case err != nil:
 		return dec, internalError("Could not choose a deployment.")
@@ -350,16 +359,19 @@ func (g *snapshot) emptyProfile(tenant config.Tenant, rr *routeRequest) *Error {
 }
 
 // keeper returns the router's Keep filter: deployments without an
-// adapter, then those keep excludes.
-func (g *snapshot) keeper(keep func(*catalog.Deployment) string) func(*catalog.Deployment) string {
+// adapter, then those keep excludes, then those the caller's own
+// credentials make ineligible (byok, which may be nil).
+func (g *snapshot) keeper(keep func(*catalog.Deployment) string, byok *byokState) func(*catalog.Deployment) string {
 	return func(d *catalog.Deployment) string {
 		if g.adapters[d.Provider] == nil {
 			return "provider type " + d.ProviderType + " is not supported"
 		}
 		if keep != nil {
-			return keep(d)
+			if r := keep(d); r != "" {
+				return r
+			}
 		}
-		return ""
+		return byok.keep(d)
 	}
 }
 

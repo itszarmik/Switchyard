@@ -20,6 +20,7 @@ import (
 
 	"switchyard/internal/config"
 	"switchyard/internal/reqctx"
+	"switchyard/internal/server"
 )
 
 // adminEnv is the admin API over a MemoryStore, with a replica that syncs
@@ -43,6 +44,14 @@ type adminEnv struct {
 // off (no store).
 func newAdminEnv(t *testing.T, disabled bool) *adminEnv {
 	t.Helper()
+	return newAdminEnvWith(t, disabled, nil)
+}
+
+// newAdminEnvWith is newAdminEnv with the options edited by edit. A
+// request's X-Test-Actor header, "tenant/token", makes it act as that
+// tenant's admin token, as server.HandleAdminTenant would.
+func newAdminEnvWith(t *testing.T, disabled bool, edit func(*AdminOptions)) *adminEnv {
+	t.Helper()
 	clk := newClock(time.Now())
 	e := &adminEnv{t: t, store: NewMemoryStore(clk.now), mux: http.NewServeMux(), reg: prometheus.NewRegistry(), clock: clk}
 	var hc string
@@ -62,11 +71,19 @@ func newAdminEnv(t *testing.T, disabled bool) *adminEnv {
 		}
 		o.Store, o.Syncer, o.Directory = e.store, e.rep.s, e.rep.h.Load
 	}
+	if edit != nil {
+		edit(&o)
+	}
 	log := slog.New(slog.NewJSONHandler(lockedWriter{&e.logsMu, &e.logs}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	for _, r := range NewAdmin(o).Routes() {
 		h := r.Handler
 		e.mux.Handle(r.Pattern, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			h.ServeHTTP(w, req.WithContext(reqctx.WithLogger(req.Context(), log)))
+			ctx := reqctx.WithLogger(req.Context(), log)
+			if a := req.Header.Get("X-Test-Actor"); a != "" {
+				tenant, tok, _ := strings.Cut(a, "/")
+				ctx = server.WithActor(ctx, server.AdminActor{TenantID: tenant, TokenID: tok})
+			}
+			h.ServeHTTP(w, req.WithContext(ctx))
 		}))
 	}
 	return e

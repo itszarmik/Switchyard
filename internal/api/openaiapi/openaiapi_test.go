@@ -117,7 +117,7 @@ func TestChatPassthrough(t *testing.T) {
 			t.Errorf("request line %s = %v, want %v", k, rec[k], want)
 		}
 	}
-	if e.metricValue(t, "switchyard_upstream_requests_total", "gpt-test", "ok", "fake") != 1 {
+	if e.metricValue(t, "switchyard_upstream_requests_total", "operator", "gpt-test", "ok", "fake") != 1 {
 		t.Error("upstream_requests_total{outcome=ok} not incremented")
 	}
 }
@@ -418,7 +418,7 @@ func TestUpstreamErrors(t *testing.T) {
 					t.Errorf("X-Switchyard-Model = %q", v)
 				}
 				waitFor(t, "the upstream outcome metric", func() bool {
-					return e.metricValue(t, "switchyard_upstream_requests_total", "gpt-test", tt.outcome, "fake") == 1
+					return e.metricValue(t, "switchyard_upstream_requests_total", "operator", "gpt-test", tt.outcome, "fake") == 1
 				})
 				if strings.Contains(e.logs.String(), providerKey) {
 					t.Error("the logs contain the provider key")
@@ -495,7 +495,7 @@ func TestUpstreamUnreachableAndTimeouts(t *testing.T) {
 				t.Errorf("error = %+v", env.Error)
 			}
 			waitFor(t, "the upstream outcome metric", func() bool {
-				return e.metricValue(t, "switchyard_upstream_requests_total", "gpt-test", tt.outcome, "fake") == 1
+				return e.metricValue(t, "switchyard_upstream_requests_total", "operator", "gpt-test", tt.outcome, "fake") == 1
 			})
 		})
 	}
@@ -549,7 +549,7 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 				t.Errorf("request line error_code = %v", code)
 			}
 			waitFor(t, "the canceled outcome", func() bool {
-				return e.metricValue(t, "switchyard_upstream_requests_total", "gpt-test", "canceled", "fake") == 1
+				return e.metricValue(t, "switchyard_upstream_requests_total", "operator", "gpt-test", "canceled", "fake") == 1
 			})
 		})
 	}

@@ -191,3 +191,15 @@ func mustPrice(t *testing.T, s string) Price {
 	}
 	return p
 }
+
+// defaultCredentials is control_plane.credentials with its defaults
+// applied and no backend.
+func defaultCredentials() Credentials {
+	return Credentials{
+		CacheTTL: Duration(DefaultCredentialCacheTTL), RecheckInterval: Duration(DefaultCredentialRecheck),
+		KMS: KMS{
+			Timeout: Duration(DefaultKMSTimeout), Vault: VaultKMS{Mount: DefaultVaultMount},
+			GCP: GCPKMS{Endpoint: DefaultGCPKMSEndpoint, MetadataEndpoint: DefaultGCPMetadataEndpoint},
+		},
+	}
+}

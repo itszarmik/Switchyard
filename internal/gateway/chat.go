@@ -160,7 +160,7 @@ func chatRoute(ex Exchange, rec *record, req *schema.ChatRequest, size int) rout
 	images, inline := req.ImageParts()
 	return routeRequest{
 		model: req.Model(), header: ex.Header(), chat: req,
-		tenant: rec.tenant, keyID: rec.keyID, tags: rec.tags, caller: rec.caller, scopes: rec.scopes,
+		tenant: rec.tenant, keyID: rec.keyID, tags: rec.tags, caller: rec.caller, scopes: rec.scopes, byok: rec.byok,
 		size: size, images: images, inline: inline,
 		maxTokens: maxTokens, hasMax: hasMax, outputs: chatOutputs(req),
 		required: req.RequiredCapabilities(), stream: req.Stream(),
@@ -181,6 +181,7 @@ func (g *snapshot) chatStage(ex Exchange, rec *record, req *schema.ChatRequest, 
 			MaxOutputTokens: d.Model.MaxOutputTokens, Capabilities: d.Capabilities,
 			NoStreamUsage: !d.Capabilities.Has(schema.CapStreamUsage),
 			Breakpoints:   g.breakpointCounter(d.Provider),
+			APIKey:        rec.byok.keyFor(d),
 		}
 		if rec.route != nil {
 			preq.PromptCache = promptCacheOptions(rec.route.eff.PromptCache, d)

@@ -70,6 +70,11 @@ type Request struct {
 	// adapter sent and whose they were (BreakpointsClient or
 	// BreakpointsAuto), for switchyard_prompt_cache_breakpoints_total.
 	Breakpoints func(source string, n int)
+	// APIKey, when set, is the tenant's own API key for the provider
+	// (bring your own key, DESIGN §16.2): the adapter sends it instead of
+	// the provider's configured key, and scrubs it from what it reports
+	// as it scrubs its own.
+	APIKey string
 }
 
 // PromptCache is a request's prompt-cache options (config
@@ -111,6 +116,8 @@ type CompletionRequest struct {
 	Header http.Header
 	// NoStreamUsage is as in Request.
 	NoStreamUsage bool
+	// APIKey is as in Request.
+	APIKey string
 }
 
 // Responder is implemented by adapters that can serve the Responses API
@@ -139,6 +146,8 @@ type ResponsesRequest struct {
 	UpstreamModel string
 	// Header holds the client's request headers, as in Request.
 	Header http.Header
+	// APIKey is as in Request.
+	APIKey string
 }
 
 // Embedder is implemented by adapters whose provider serves /v1/embeddings.
@@ -157,6 +166,18 @@ type EmbedRequest struct {
 	UpstreamModel string
 	// Header holds the client's request headers, as in Request.
 	Header http.Header
+	// APIKey is as in Request.
+	APIKey string
+}
+
+// Verifier is implemented by adapters that can check an API key with one
+// cheap authenticated call (listing the provider's models), for the admin
+// API's ?verify=true on a tenant credential.
+type Verifier interface {
+	// VerifyKey calls the provider with apiKey instead of the configured
+	// key: nil when the provider accepted it, else an *Error (KindAuth
+	// when it refused the key).
+	VerifyKey(ctx context.Context, apiKey string) error
 }
 
 // Response is a successful non-streaming upstream answer.
@@ -391,6 +412,11 @@ type Error struct {
 	// BilledUsage is the normalized usage that answer reported, or nil if
 	// it reported none. It is set only with Billed.
 	BilledUsage *schema.Usage
+	// TenantKey is set, by the gateway, on the failure of an attempt made
+	// with a tenant's own API key (bring your own key, DESIGN §16.2): a
+	// KindAuth failure then tells the tenant its key was refused, rather
+	// than blaming the gateway's.
+	TenantKey bool
 }
 
 // MayHaveBilled reports whether the failed upstream call err may have

@@ -135,6 +135,11 @@ type CandidateInfo struct {
 	// Rank is the 1-based position of an eligible candidate in the
 	// ranking; 0 (omitted) for an ineligible one.
 	Rank int `json:"rank,omitempty"`
+	// Credential is whose provider key the candidate would be called
+	// with: operator, or tenant for the caller's own (bring your own key,
+	// DESIGN §16.2). Never a key or a credential id. The router leaves it
+	// empty; the gateway's explain fills it in.
+	Credential string `json:"credential,omitempty"`
 	// Notes flag estimates that used a fallback (NoteNoQualityPrior,
 	// NoteNoLatency, NotePricingUnknown), the prompt cache's part in
 	// the cost (NotePromptCacheWarm, NoteCacheWrite), and capabilities

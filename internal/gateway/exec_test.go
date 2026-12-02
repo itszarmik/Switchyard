@@ -384,7 +384,7 @@ func TestFallbackOnServerError(t *testing.T) {
 				if got := metricValue(t, e.reg, "switchyard_retries_total", "m@a", "server_error"); got != float64(tc.retries) {
 					t.Errorf("retries_total = %v, want %d", got, tc.retries)
 				}
-				if got := metricValue(t, e.reg, "switchyard_upstream_requests_total", "m", "server_error", "a"); got != float64(tc.retries+1) {
+				if got := metricValue(t, e.reg, "switchyard_upstream_requests_total", "operator", "m", "server_error", "a"); got != float64(tc.retries+1) {
 					t.Errorf("upstream_requests_total{a, server_error} = %v", got)
 				}
 			})
@@ -673,23 +673,23 @@ func TestBreakerShiftsTraffic(t *testing.T) {
 	if res.info.Provider != "b" || res.info.Attempts != 1 || res.info.RouteReason != "cheapest_eligible" || e.calls() != "a=2 b=3 c=0" {
 		t.Fatalf("with the breaker open: info %+v, calls %s", res.info, e.calls())
 	}
-	if got := metricValue(t, reg, "switchyard_circuit_state", "m@a"); got != 2 {
+	if got := metricValue(t, reg, "switchyard_circuit_state", "m@a", "deployment"); got != 2 {
 		t.Errorf("circuit_state = %v, want 2", got)
 	}
 	// After open_for a probe goes through and, succeeding, closes it.
 	e.a.script(step{})
 	clk.advance(30 * time.Second)
-	if got := metricValue(t, reg, "switchyard_circuit_state", "m@a"); got != 1 {
+	if got := metricValue(t, reg, "switchyard_circuit_state", "m@a", "deployment"); got != 1 {
 		t.Errorf("circuit_state after open_for = %v, want 1", got)
 	}
 	if res := e.chat(false); res.info.Provider != "a" {
 		t.Fatalf("probe served by %q", res.info.Provider)
 	}
-	if got := metricValue(t, reg, "switchyard_circuit_state", "m@a"); got != 0 {
+	if got := metricValue(t, reg, "switchyard_circuit_state", "m@a", "deployment"); got != 0 {
 		t.Errorf("circuit_state after the probe = %v, want 0", got)
 	}
 	for _, to := range []string{"open", "half_open", "closed"} {
-		if got := metricValue(t, reg, "switchyard_circuit_transitions_total", "m@a", to); got != 1 {
+		if got := metricValue(t, reg, "switchyard_circuit_transitions_total", "m@a", "deployment", to); got != 1 {
 			t.Errorf("circuit_transitions_total{to=%s} = %v", to, got)
 		}
 	}
@@ -980,7 +980,7 @@ func TestPlanPrefersProviderDiversity(t *testing.T) {
 		t.Fatal(err)
 	}
 	var p plan
-	if perr := e.g.current().buildPlan(&p, res, nil, 10, 10, nil); perr != nil {
+	if perr := e.g.current().buildPlan(&p, res, nil, 10, 10, nil, nil); perr != nil {
 		t.Fatal(perr)
 	}
 	if len(p.entries) != 2 || p.entries[0].d.ID != "m@a" || p.entries[1].d.ID != "m@b" {

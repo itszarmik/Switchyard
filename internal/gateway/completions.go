@@ -63,7 +63,7 @@ func (g *snapshot) Completions(ctx context.Context, ex Exchange) {
 	maxTokens, hasMax := req.MaxTokens()
 	rr := routeRequest{
 		model: req.Model(), header: ex.Header(),
-		tenant: rec.tenant, keyID: rec.keyID, tags: rec.tags, caller: rec.caller, scopes: rec.scopes,
+		tenant: rec.tenant, keyID: rec.keyID, tags: rec.tags, caller: rec.caller, scopes: rec.scopes, byok: rec.byok,
 		size: len(body), maxTokens: maxTokens, hasMax: hasMax, outputs: completionOutputs(req),
 		stream: req.Stream(),
 	}
@@ -130,6 +130,7 @@ func (g *snapshot) completionStage(ex Exchange, rec *record, req *schema.Complet
 		creq := &providers.CompletionRequest{
 			Completion: r, UpstreamModel: d.UpstreamModel, Header: ex.Header(),
 			NoStreamUsage: !d.Capabilities.Has(schema.CapStreamUsage),
+			APIKey:        rec.byok.keyFor(d),
 		}
 		s := staged{provider: d.Provider, dropped: dropped, native: true}
 		if r.Stream() {

@@ -105,6 +105,9 @@ type record struct {
 	// knownCaller); caller is never nil once knownCaller has passed.
 	caller *config.Tenant
 	scopes []budget.Scope
+	// byok is the caller's own provider keys (bring your own key), or nil
+	// when its byok is off.
+	byok *byokState
 	// status is the HTTP status the client was sent, once it was.
 	status int
 	// model is the resolved catalog model, the baseline of the savings.
@@ -240,6 +243,7 @@ func (g *snapshot) knownCaller(ex Exchange, rec *record) bool {
 		}
 	}
 	if rec.caller != nil && g.policy.Known(*rec.caller, rec.keyID) {
+		rec.byok = g.newByok(rec.ctx, rec)
 		return true
 	}
 	rec.authenticated = false

@@ -234,7 +234,7 @@ func (e *relEnv) adminGet(t *testing.T, path string) string {
 }
 
 // metric returns the value of the series named by a /metrics line prefix
-// such as `switchyard_circuit_state{deployment="m@primary"}`, or -1.
+// such as `switchyard_circuit_state{deployment="m@primary",scope="deployment"}`, or -1.
 func (e *relEnv) metric(t *testing.T, series string) float64 {
 	t.Helper()
 	for _, line := range strings.Split(e.adminGet(t, "/metrics"), "\n") {
@@ -337,7 +337,7 @@ func TestReliabilityFallbackOn503(t *testing.T) {
 			metrics := e.adminGet(t, "/metrics")
 			for _, want := range []string{
 				`switchyard_fallbacks_total{from="m@primary",kind="server_error",to="m@claude"} 3`,
-				`switchyard_upstream_requests_total{model="m",outcome="server_error",provider="primary"}`,
+				`switchyard_upstream_requests_total{credential="operator",model="m",outcome="server_error",provider="primary"}`,
 			} {
 				if !strings.Contains(metrics, want) {
 					t.Errorf("/metrics has no %s", want)
@@ -584,7 +584,7 @@ func TestReliabilityBreaker(t *testing.T) {
 	if got := e.breakerState(t, "m@primary"); got != "open" {
 		t.Fatalf("breaker %q after 3 failures, want open", got)
 	}
-	if got := e.metric(t, `switchyard_circuit_state{deployment="m@primary"}`); got != 2 {
+	if got := e.metric(t, `switchyard_circuit_state{deployment="m@primary",scope="deployment"}`); got != 2 {
 		t.Errorf("circuit_state = %v, want 2", got)
 	}
 	// Traffic shifts: the primary is skipped, not tried.
@@ -609,11 +609,11 @@ func TestReliabilityBreaker(t *testing.T) {
 	if got := e.breakerState(t, "m@primary"); got != "closed" {
 		t.Errorf("breaker %q after a successful probe, want closed", got)
 	}
-	if got := e.metric(t, `switchyard_circuit_state{deployment="m@primary"}`); got != 0 {
+	if got := e.metric(t, `switchyard_circuit_state{deployment="m@primary",scope="deployment"}`); got != 0 {
 		t.Errorf("circuit_state = %v, want 0", got)
 	}
 	for _, to := range []string{"open", "half_open", "closed"} {
-		if got := e.metric(t, `switchyard_circuit_transitions_total{deployment="m@primary",to="`+to+`"}`); got != 1 {
+		if got := e.metric(t, `switchyard_circuit_transitions_total{deployment="m@primary",scope="deployment",to="`+to+`"}`); got != 1 {
 			t.Errorf("circuit_transitions_total{to=%s} = %v", to, got)
 		}
 	}
@@ -877,7 +877,7 @@ func TestReliabilityAdminAndMetrics(t *testing.T) {
 	for _, want := range []string{
 		`switchyard_rate_limit_cooldowns_total{deployment="m@primary"} 1`,
 		`switchyard_fallbacks_total{from="m@primary",kind="rate_limited",to="m@claude"} 1`,
-		`switchyard_circuit_state{deployment="m@backup"} 0`,
+		`switchyard_circuit_state{deployment="m@backup",scope="deployment"} 0`,
 		`switchyard_provider_in_flight{provider="backup"} 0`,
 	} {
 		if !strings.Contains(metrics, want) {

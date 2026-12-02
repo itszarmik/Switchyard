@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -241,9 +242,15 @@ func (g *snapshot) execute(ctx context.Context, ex Exchange, rec *record, stage 
 				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: "provider at max_concurrency " + strconv.Itoa(e.prov.Max())})
 				break
 			}
-			adm, reason := e.health.Admit(retry)
+			adm, reason := e.health.AdmitFor(retry, rec.byok.usesTenantKey(e.d))
 			if reason != "" {
 				e.prov.Release()
+				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
+				break
+			}
+			if reason := rec.byok.claim(e.d); reason != "" {
+				e.prov.Release()
+				e.health.Done(adm, health.Result{Kind: providers.KindCanceled})
 				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
 				break
 			}
@@ -364,6 +371,11 @@ func (g *snapshot) recordFailure(ctx context.Context, rec *record, e *planEntry,
 		st.lastLimit = f
 	}
 	if a.kind == providers.KindAuth {
+		if s := rec.byok.tenantSlot(e.d.Provider); s != nil {
+			reqctx.Logger(ctx).WarnContext(ctx, "upstream rejected a tenant's own credential",
+				"provider", e.d.Provider, "deployment", e.d.ID, "credential_id", s.id, "error", upstreamMessage(a.err))
+			return
+		}
 		reqctx.Logger(ctx).ErrorContext(ctx, "upstream rejected the provider credential",
 			"provider", e.d.Provider, "deployment", e.d.ID, "error", upstreamMessage(a.err))
 	}
@@ -401,7 +413,14 @@ func (g *snapshot) answerFailure(ctx context.Context, ex Exchange, rec *record, 
 		e = upstreamError(&providers.Error{Kind: providers.KindCanceled})
 		rec.errorCode = codeCanceled
 	case f.failures == 0:
-		e = noHealthyUpstream(rec.plan.model, f.skipped)
+		// Every entry was skipped. When the request's own credentials are
+		// all that kept it out (a rejected credential's probe taken by
+		// another request, P16 review B31), the answer is the one routing
+		// gives for that state, not the gateway's 503.
+		e = credentialAnswer(rec.plan.model, append(slices.Clip(rec.plan.exclusions), f.skipped...), rec.byok)
+		if e == nil {
+			e = noHealthyUpstream(rec.plan.model, f.skipped)
+		}
 	case f.allLimited:
 		answer = &f.lastLimit
 	default:
@@ -527,7 +546,7 @@ func (g *snapshot) runAttempt(ctx context.Context, ex Exchange, rec *record, sta
 		}
 	}()
 	var sent atomic.Bool
-	start := time.Now()
+	start, startedAt := time.Now(), g.now()
 	a := g.try(sentTrace(ctx, &sent), ex, rec, stage, e, info)
 	dur := time.Since(start)
 	ended = true
@@ -536,7 +555,7 @@ func (g *snapshot) runAttempt(ctx context.Context, ex Exchange, rec *record, sta
 		rec.sentPlain = true
 		rec.sentPlainEst = max(rec.sentPlainEst, g.estimate(rec, e.d))
 	}
-	g.recordAttempt(ctx, rec, e, a, dur, "")
+	g.recordAttempt(ctx, rec, e, a, startedAt, dur, "")
 	endAttemptSpan(span, rec.attempts, e.d, a, retryReason)
 	return a
 }
@@ -646,9 +665,11 @@ func billable(k providers.Kind) bool {
 // budget running out. A client that went away or stopped reading
 // (server.write_timeout) is canceled already.
 //
-// mark, when set, is appended to the attempt's outcome in the attempt
-// chain (the hedge's ":hedge").
-func (g *snapshot) recordAttempt(ctx context.Context, rec *record, e *planEntry, a attempt, dur time.Duration, mark string) {
+// startedAt is when the attempt started, on the gateway's clock
+// (Options.Clock), the one the credential health is ordered by. mark,
+// when set, is appended to the attempt's outcome in the attempt chain
+// (the hedge's ":hedge").
+func (g *snapshot) recordAttempt(ctx context.Context, rec *record, e *planEntry, a attempt, startedAt time.Time, dur time.Duration, mark string) {
 	healthKind := a.kind
 	switch {
 	case ctx.Err() != nil && (a.kind == providers.KindTimeout || a.kind == providers.KindTransport):
@@ -663,6 +684,8 @@ func (g *snapshot) recordAttempt(ctx context.Context, rec *record, e *planEntry,
 			res.RetryAfter = pe.RetryAfter
 		}
 	}
+	// Refusals and rate limits are the key's that got them (keyOutcome).
+	g.keyOutcome(rec, e.d, a.kind, a.err, startedAt, &res)
 	outcome := string(a.kind)
 	if a.kind == "" {
 		outcome = providers.OutcomeOK
@@ -678,7 +701,7 @@ func (g *snapshot) recordAttempt(ctx context.Context, rec *record, e *planEntry,
 	}
 	m := g.metrics
 	d := e.d
-	m.upstreamRequests.WithLabelValues(d.Provider, d.Model.ID, outcome).Inc()
+	m.upstreamRequests.WithLabelValues(d.Provider, d.Model.ID, outcome, rec.byok.keyLabel(d.Provider)).Inc()
 	m.upstreamDuration.WithLabelValues(d.Provider, d.Model.ID).Observe(dur.Seconds())
 	if a.kind == "" && a.ttft > 0 {
 		m.upstreamTTFT.WithLabelValues(d.Provider, d.Model.ID).Observe(a.ttft.Seconds())

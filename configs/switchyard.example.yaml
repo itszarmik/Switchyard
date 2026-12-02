@@ -577,6 +577,14 @@ tenants:
         window: day
         limit_usd: "50"
         on_exhausted: notify
+    # Bring your own key (DESIGN §16.2): with byok preferred, this
+    # tenant's requests to a provider it has a key for below carry its own
+    # key, and the operator's elsewhere; with required, only those
+    # providers are used. Default off. A key that cannot be used never
+    # falls back to the operator's. Reloadable.
+    # byok: preferred
+    # credentials:
+    #   openai: ${ACME_OPENAI_API_KEY}
 
 # The dynamic control plane (DESIGN §17.2, docs/admin-api.md): tenants and
 # keys created, changed and revoked at runtime through the admin API
@@ -598,6 +606,32 @@ tenants:
 #   # keep working, from the same client address too. Default 0: keep
 #   # serving the last directory.
 #   max_staleness: 2m
+#   # Database tenants' own provider keys (bring your own key), stored
+#   # through the admin API (/admin/v1/tenants/{id}/credentials) sealed
+#   # under a KMS: AES-256-GCM per credential, its data key wrapped by the
+#   # backend's key. Without a backend, the admin API refuses to store
+#   # them. Restart-only.
+#   credentials:
+#     kms:
+#       backend: local   # local, vault, aws or gcp
+#       # local: 32-byte keys, base64 (openssl rand -base64 32); keep the
+#       # old ones listed after a rotation until a rewrap
+#       # (POST /admin/v1/credentials/rewrap) has moved every credential.
+#       local:
+#         active: k2
+#         keys:
+#           - {id: k2, key: "${file:/run/secrets/switchyard-kek-2}"}
+#           - {id: k1, key: "${file:/run/secrets/switchyard-kek-1}"}
+#       # vault: {address: https://vault.internal:8200, token_file: /vault/token, key: switchyard}
+#       # aws: {key_id: alias/switchyard, region: eu-west-1}
+#       # gcp: {key: projects/p/locations/europe-west1/keyRings/r/cryptoKeys/switchyard}
+#       timeout: 5s
+#     # How long a replica keeps a decrypted key before asking the KMS
+#     # again (and serves it, while the KMS is down, for one more).
+#     cache_ttl: 10m
+#     # How long a key the provider refused stays out of its tenant's
+#     # routing before one request tries it again.
+#     recheck_interval: 5m
 
 # Budget settings for every tenant.
 budgets:

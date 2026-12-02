@@ -203,7 +203,7 @@ func (l *MemoryLedger) Report(ctx context.Context, q Query) (*Report, error) {
 			}
 		}
 		ev := m.ev
-		total.addJoined(ev, m.shadow, m.feedback)
+		total.addJoined(ev, m.shadow, m.shadowCost, m.feedback)
 		if len(q.GroupBy) == 0 {
 			continue
 		}
@@ -221,7 +221,7 @@ func (l *MemoryLedger) Report(ctx context.Context, q Query) (*Report, error) {
 			}
 			keys[id] = key
 		}
-		a.addJoined(ev, m.shadow, m.feedback)
+		a.addJoined(ev, m.shadow, m.shadowCost, m.feedback)
 	}
 
 	r := &Report{From: q.From, To: q.To, GroupBy: q.GroupBy, Verification: q.Verification, Totals: total.totals(q.Verification)}
@@ -240,11 +240,13 @@ func (l *MemoryLedger) Report(ctx context.Context, q Query) (*Report, error) {
 }
 
 // joinedEvent is an event with the shadow evaluation and the feedback of
-// its tenant and ID, if any.
+// its tenant and ID, if any, and the shadow evaluation whose cost it
+// carries (ShadowCarrierID).
 type joinedEvent struct {
-	ev       *Event
-	shadow   *ShadowEval
-	feedback *Feedback
+	ev         *Event
+	shadow     *ShadowEval
+	shadowCost *ShadowEval
+	feedback   *Feedback
 }
 
 // matching returns the kept events of q's tenant (every tenant when it is
@@ -265,7 +267,14 @@ func (l *MemoryLedger) matching(q Query) []joinedEvent {
 			continue
 		}
 		k := rowKey{ev.Tenant, ev.ID}
-		out = append(out, joinedEvent{ev: ev, shadow: l.shadows.byKey[k], feedback: l.feedback.byKey[k]})
+		j := joinedEvent{ev: ev, feedback: l.feedback.byKey[k]}
+		if !ev.OverheadOnly {
+			j.shadow = l.shadows.byKey[k]
+		}
+		if id := ShadowCarrierID(ev); id != "" {
+			j.shadowCost = l.shadows.byKey[rowKey{ev.Tenant, id}]
+		}
+		out = append(out, j)
 	}
 	return out
 }

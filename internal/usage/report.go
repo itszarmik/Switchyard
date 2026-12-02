@@ -87,7 +87,7 @@ func validGroupBy(g string) bool {
 	switch g {
 	case GroupByDay, GroupByModel, GroupByDeployment, GroupByProvider, GroupByKey,
 		GroupByEndpoint, GroupByStatusClass, GroupByCacheStatus, GroupByProfile, GroupByRoutingMode,
-		GroupByCategory:
+		GroupByCategory, GroupByCredential:
 		return true
 	}
 	tag, ok := strings.CutPrefix(g, GroupByTagPrefix)
@@ -119,6 +119,8 @@ func groupValue(ev *Event, g string) string {
 		return ev.RoutingMode
 	case GroupByCategory:
 		return ev.Category
+	case GroupByCredential:
+		return ev.Credential
 	}
 	return ev.Tags[strings.TrimPrefix(g, GroupByTagPrefix)]
 }
@@ -161,8 +163,10 @@ type categorySums struct {
 }
 
 // addJoined adds one event and the shadow evaluation and feedback that
-// join to it, either of which may be nil.
-func (a *accumulator) addJoined(ev *Event, se *ShadowEval, fb *Feedback) {
+// join to it, any of which may be nil: se is the request's evaluation,
+// for the quality sums, and cost the evaluation whose cost the event
+// carries (ShadowCarrierID).
+func (a *accumulator) addJoined(ev *Event, se, cost *ShadowEval, fb *Feedback) {
 	a.add(ev)
 	ci := categoryIndex(ev.Category)
 	if ci >= 0 && ev.CostKnown {
@@ -175,8 +179,10 @@ func (a *accumulator) addJoined(ev *Event, se *ShadowEval, fb *Feedback) {
 		}
 		a.cats[ci].savings = a.cats[ci].savings.Add(s)
 	}
+	if cost != nil {
+		a.shadowCost = a.shadowCost.Add(cost.Cost)
+	}
 	if se != nil {
-		a.shadowCost = a.shadowCost.Add(se.Cost)
 		if ci >= 0 {
 			c := &a.cats[ci]
 			switch {
@@ -197,6 +203,10 @@ func (a *accumulator) addJoined(ev *Event, se *ShadowEval, fb *Feedback) {
 
 // add adds one event.
 func (a *accumulator) add(ev *Event) {
+	if ev.OverheadOnly {
+		a.overhead = a.overhead.Add(ev.OverheadCost)
+		return
+	}
 	a.requests++
 	if ev.Status >= 400 {
 		a.errors++

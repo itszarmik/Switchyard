@@ -408,14 +408,20 @@ func TestReportVerificationQuery(t *testing.T) {
 // addQualityRows gives events categories and returns shadow evaluations
 // and feedback for some of them, for the memory and Postgres parity test.
 // Some categories pass often enough to be verified, others do not. A few
-// rows name another tenant's requests, which reports never join.
-func addQualityRows(events []*Event, seed uint64) ([]*ShadowEval, []*Feedback) {
+// rows name another tenant's requests, which reports never join. A
+// sampled request that a tenant's key paid gets the operator's
+// overhead-only event that carries its shadow cost, as the gateway
+// records it (P16 review B20); it is appended to the events returned.
+func addQualityRows(events []*Event, seed uint64) ([]*Event, []*ShadowEval, []*Feedback) {
 	rng := rand.New(rand.NewPCG(seed, 2))
 	cats := []string{"coding", "creative", "extraction", "general", "reasoning", "tool_use", "", "other"}
 	pass := map[string]float64{"coding": 0.99, "general": 0.97, "reasoning": 0.6, "creative": 0.9}
 	var shadows []*ShadowEval
 	var feedback []*Feedback
 	for i, ev := range events {
+		if ev.OverheadOnly {
+			continue // another payer's overhead: no request to evaluate
+		}
 		ev.Category = cats[rng.IntN(len(cats))]
 		if rng.IntN(3) == 0 {
 			s := &ShadowEval{
@@ -436,6 +442,20 @@ func addQualityRows(events []*Event, seed uint64) ([]*ShadowEval, []*Feedback) {
 				s.Tenant = "nobody"
 			}
 			shadows = append(shadows, s)
+			if ev.Credential != CredentialOperator && ev.Credential != "" && rng.IntN(8) != 0 {
+				// One in eight is left without (a lost event): its shadow
+				// cost is in no group.
+				carrier := &Event{
+					ID: ev.ID + "/overhead/operator", Time: ev.Time, Tenant: ev.Tenant, KeyID: ev.KeyID, Endpoint: ev.Endpoint,
+					RequestedModel: ev.RequestedModel, CostKnown: true, Credential: CredentialOperator, OverheadOnly: true,
+					Status: ev.Status, CacheStatus: ev.CacheStatus, Category: ev.Category, Tags: ev.Tags, ConfigVersion: ev.ConfigVersion,
+					Profile: ev.Profile, RoutingMode: ev.RoutingMode,
+				}
+				if rng.IntN(2) == 0 {
+					carrier.OverheadCost = FromNanoUSD(rng.Int64N(10_000_000))
+				}
+				events = append(events, carrier)
+			}
 		}
 		if rng.IntN(5) == 0 {
 			feedback = append(feedback, &Feedback{
@@ -443,12 +463,12 @@ func addQualityRows(events []*Event, seed uint64) ([]*ShadowEval, []*Feedback) {
 			})
 		}
 	}
-	return shadows, feedback
+	return events, shadows, feedback
 }
 
 func TestMemoryLedgerRandomQuality(t *testing.T) {
 	events := randomEvents(t, 7, 2000)
-	shadows, feedback := addQualityRows(events, 7)
+	events, shadows, feedback := addQualityRows(events, 7)
 	l := newMemoryWith(events)
 	ctx := context.Background()
 	for _, s := range shadows {
@@ -499,6 +519,21 @@ func qualityQueries() []Query {
 
 // checkQualityAgainstRows recomputes the report's shadow totals from the
 // rows, joined by tenant and request ID as the stores join them.
+// shadowCarried is the request whose shadow cost ev carries, written out
+// apart from ShadowCarrierID: the shadow and judge calls are the
+// operator's, so the request's own event when the operator paid it, else
+// the request's operator overhead-only event; "" for any other event.
+func shadowCarried(ev *Event) string {
+	operator := ev.Credential == "operator"
+	switch {
+	case !ev.OverheadOnly && (operator || ev.Credential == ""):
+		return ev.ID
+	case ev.OverheadOnly && operator && strings.HasSuffix(ev.ID, "/overhead/operator"):
+		return strings.TrimSuffix(ev.ID, "/overhead/operator")
+	}
+	return "\x00none"
+}
+
 func checkQualityAgainstRows(t *testing.T, q Query, r *Report, events []*Event, shadows []*ShadowEval, feedback []*Feedback) {
 	t.Helper()
 	type key struct{ tenant, id string }
@@ -518,8 +553,10 @@ func checkQualityAgainstRows(t *testing.T, q Query, r *Report, events []*Event, 
 		if (q.Tenant != "" && ev.Tenant != q.Tenant) || ev.Time.Before(q.From) || !ev.Time.Before(q.To) {
 			continue
 		}
-		if s := se[key{ev.Tenant, ev.ID}]; s != nil {
+		if s := se[key{ev.Tenant, shadowCarried(ev)}]; s != nil {
 			cost = cost.Add(s.Cost)
+		}
+		if s := se[key{ev.Tenant, ev.ID}]; s != nil && !ev.OverheadOnly {
 			if s.ErrorKind == "" && categoryIndex(ev.Category) >= 0 {
 				n++
 			}

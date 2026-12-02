@@ -170,6 +170,8 @@ func upstreamError(err error) *Error {
 			}
 		}
 		return e
+	case pe.Kind == providers.KindAuth && pe.TenantKey:
+		return tenantKeyRejected(pe.Status)
 	case pe.Kind == providers.KindAuth:
 		return &Error{
 			Status: http.StatusBadGateway, Type: apierror.TypeServer, Code: codeUpstreamError,

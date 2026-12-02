@@ -15,11 +15,18 @@ groups:
       # §15.4: a provider's error rate stays above 5 % for 5 minutes. Errors
       # are the failures the provider or the path to it caused; client
       # errors (400, context length, content filter, a client that went
-      # away) are not counted.
+      # away) are not counted. A refusal, a rate limit or a 404 counts only
+      # for the operator's key: a tenant's own key (credential="tenant")
+      # being refused, rate-limited or denied a model its organization may
+      # not use is its account's matter, not the provider's.
       - alert: SwitchyardProviderErrorRateHigh
         expr: |
           (
-            sum by (provider) (rate(switchyard_upstream_requests_total{outcome=~"transport|timeout|server_error|rate_limited|auth|not_found"}[5m]))
+            sum by (provider) (
+              rate(switchyard_upstream_requests_total{outcome=~"transport|timeout|server_error"}[5m])
+              or
+              rate(switchyard_upstream_requests_total{credential="operator",outcome=~"rate_limited|auth|not_found"}[5m])
+            )
             /
             sum by (provider) (rate(switchyard_upstream_requests_total[5m]))
           ) > 0.05
@@ -40,8 +47,11 @@ groups:
         # Open (2) within each 3-minute window, not merely "not closed": an
         # open breaker turns half-open (1) after open_for, with or without
         # traffic, and only a probe request closes it, so a deployment no
-        # longer routed to would otherwise stay "not closed" for ever.
-        expr: max_over_time(switchyard_circuit_state[3m]) == 2
+        # longer routed to would otherwise stay "not closed" for ever. The
+        # deployment's own breaker only: the operator key's circuit
+        # (scope="operator_key") opens on refusals of the key, which
+        # SwitchyardUpstreamAuthFailures reports.
+        expr: max_over_time(switchyard_circuit_state{scope="deployment"}[3m]) == 2
         for: 5m
         labels:
           severity: warning
@@ -142,7 +152,10 @@ groups:
 
       # §14.1: a provider rejects our credential (401 or 403).
       - alert: SwitchyardUpstreamAuthFailures
-        expr: sum by (provider) (increase(switchyard_upstream_requests_total{outcome="auth"}[5m])) > 0
+        # The operator's key only: a tenant's own key (bring your own key)
+        # that its provider refuses is the tenant's to fix, and is counted
+        # with credential="tenant".
+        expr: sum by (provider) (increase(switchyard_credential_attempts_total{credential="operator",outcome="auth"}[5m])) > 0
         labels:
           severity: critical
         annotations:

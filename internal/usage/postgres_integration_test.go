@@ -347,7 +347,7 @@ func TestPostgresMatchesMemoryLedger(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
 	events := randomEvents(t, 11, 3000)
-	shadows, feedback := addQualityRows(events, 11)
+	events, shadows, feedback := addQualityRows(events, 11)
 	// Text Postgres cannot store must not poison a batch; it is stored
 	// cleaned.
 	odd := &Event{
@@ -425,7 +425,7 @@ func TestPostgresMatchesMemoryLedger(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := db.count(t, "SELECT count(*) FROM usage_events WHERE tenant = $1", tenant)
+			want := db.count(t, "SELECT count(*) FROM usage_events WHERE tenant = $1 AND NOT overhead_only", tenant)
 			var inGroups int64
 			for _, g := range r.Groups {
 				inGroups += g.Totals.Requests
@@ -435,11 +435,15 @@ func TestPostgresMatchesMemoryLedger(t *testing.T) {
 			}
 			// The cost total equals a SQL sum restricted to the tenant: the
 			// known cost and the overhead, which includes the cost of the
-			// shadow evaluations that join to the tenant's events.
+			// shadow evaluations that join to the tenant's operator-paid
+			// events (the request's own when the operator paid, else its
+			// operator overhead-only event; P16 review B20).
 			var sqlSum string
 			if err := db.admin.QueryRow(context.Background(),
 				`SELECT (COALESCE(sum(cost_usd) FILTER (WHERE cost_known), 0) + COALESCE(sum(overhead_cost_usd), 0) +
-	COALESCE((SELECT sum(s.shadow_cost_usd) FROM shadow_evals s JOIN usage_events e ON e.tenant = s.tenant AND e.id = s.request_id
+	COALESCE((SELECT sum(s.shadow_cost_usd) FROM shadow_evals s JOIN usage_events e ON e.tenant = s.tenant AND (
+			(e.id = s.request_id AND NOT e.overhead_only AND e.credential IN ('operator', ''))
+			OR (e.id = s.request_id || '/overhead/operator' AND e.overhead_only AND e.credential = 'operator'))
 		WHERE s.tenant = $1), 0))::text
 FROM usage_events WHERE tenant = $1`,
 				tenant).Scan(&sqlSum); err != nil {
@@ -576,9 +580,12 @@ func TestPostgresOutageBuffersThenFlushes(t *testing.T) {
 	eventually(t, 30*time.Second, "write errors during the outage", func() bool {
 		return metric(t, reg, "switchyard_usage_write_errors_total") >= 3
 	})
-	if got := metric(t, reg, "switchyard_usage_queue_depth"); got != 50 {
-		t.Errorf("queue depth during the outage = %v, want 50", got)
-	}
+	// The first batch's rows are visible at commit, but the writer lowers
+	// the queue depth only after WriteBatch returns, so the gauge can still
+	// count them for a moment.
+	eventually(t, 5*time.Second, "the queue depth to be 50 during the outage", func() bool {
+		return metric(t, reg, "switchyard_usage_queue_depth") == 50
+	})
 	if n := rows(); n != 10 {
 		t.Errorf("%d rows during the outage, want 10", n)
 	}
@@ -655,7 +662,8 @@ func TestPostgresReportsDoNotStarveWriter(t *testing.T) {
 		false, 200, 1, '', '', 'miss', 10, 0, 0, 10, true, false, 0.000001, true, '{}', 'm', 0.000001, 0, 1, 1,
 		jsonb_build_object('a', (g % 50000)::text, 'b', (g % 7)::text), 'v',
 		'balanced', 'observe', 'm@p', 0.0000005, true, 'coding', 0,
-		'', 0, 0
+		'', 0, 0,
+		'operator', false
 		FROM generate_series(1, 300000) g`, month); err != nil {
 		t.Fatalf("seed: %v", err)
 	}

@@ -61,6 +61,11 @@ type SyncerOptions struct {
 	// FullResync is the interval of the full reloads; 0 means
 	// FullResyncInterval.
 	FullResync time.Duration
+	// OnRegression, when set, is called before the data of a reload that
+	// follows a version regression (a restore, a failover) is published:
+	// what was derived from versions the database no longer has, such as
+	// decrypted credentials, must not survive it.
+	OnRegression func()
 }
 
 // Syncer keeps the database part of the directory current: a full load at
@@ -145,7 +150,8 @@ func (s *Syncer) Start(ctx context.Context) error {
 	if s.o.Listener != nil {
 		s.done.Go(func() { s.listen(bg) })
 	}
-	s.log.Info("control plane loaded", "version", c.Version, "tenants", len(d.Tenants), "keys", len(d.Keys))
+	s.log.Info("control plane loaded", "version", c.Version, "tenants", len(d.Tenants), "keys", len(d.Keys),
+		"credentials", len(d.Credentials), "admin_tokens", len(d.AdminTokens))
 	return nil
 }
 
@@ -307,15 +313,21 @@ func (s *Syncer) sync(ctx context.Context, trigger string) {
 	if recovered {
 		s.log.Info("control plane: sync recovered", "trigger", trigger, "version", c.Version)
 	}
+	if trigger == TriggerRegression && s.o.OnRegression != nil {
+		s.o.OnRegression()
+	}
 	if trigger == TriggerFull || trigger == TriggerRegression {
 		s.publish(fullData(c), trigger, r)
 		return
 	}
-	if len(c.Tenants) == 0 && len(c.Keys) == 0 && c.Version == cur.Version {
+	if len(c.Tenants) == 0 && len(c.Keys) == 0 && len(c.Credentials) == 0 && len(c.AdminTokens) == 0 && c.Version == cur.Version {
 		s.synced(trigger, r)
 		return
 	}
-	next := &Data{Version: max(cur.Version, c.Version), Tenants: maps.Clone(cur.Tenants), Keys: maps.Clone(cur.Keys)}
+	next := &Data{
+		Version: max(cur.Version, c.Version), Tenants: maps.Clone(cur.Tenants), Keys: maps.Clone(cur.Keys),
+		Credentials: maps.Clone(cur.Credentials), AdminTokens: maps.Clone(cur.AdminTokens),
+	}
 	apply(next, c)
 	s.publish(next, trigger, r)
 }
@@ -371,7 +383,10 @@ func (s *Syncer) read(ctx context.Context, since int64) (readResult, error) {
 
 // fullData returns the database part of a full load.
 func fullData(c Changes) *Data {
-	d := &Data{Version: c.Version, Tenants: make(map[string]*Tenant, len(c.Tenants)), Keys: make(map[string]*Key, len(c.Keys))}
+	d := &Data{
+		Version: c.Version, Tenants: make(map[string]*Tenant, len(c.Tenants)), Keys: make(map[string]*Key, len(c.Keys)),
+		Credentials: make(map[string]*Credential, len(c.Credentials)), AdminTokens: make(map[string]*AdminToken, len(c.AdminTokens)),
+	}
 	apply(d, c)
 	return d
 }
@@ -394,6 +409,28 @@ func apply(d *Data, c Changes) {
 			continue
 		}
 		d.Keys[k.ID] = k
+	}
+	if d.Credentials == nil {
+		d.Credentials = make(map[string]*Credential)
+	}
+	for i := range c.Credentials {
+		cr := &c.Credentials[i]
+		if cr.Deleted() {
+			delete(d.Credentials, cr.Key())
+			continue
+		}
+		d.Credentials[cr.Key()] = cr
+	}
+	if d.AdminTokens == nil {
+		d.AdminTokens = make(map[string]*AdminToken)
+	}
+	for i := range c.AdminTokens {
+		t := &c.AdminTokens[i]
+		if t.Revoked() {
+			delete(d.AdminTokens, t.ID)
+			continue
+		}
+		d.AdminTokens[t.ID] = t
 	}
 }
 

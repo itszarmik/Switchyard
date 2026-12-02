@@ -108,7 +108,7 @@ func TestLoadHappyPath(t *testing.T) {
 		},
 		RateLimits:   RateLimits{FailMode: DefaultRateLimitFailMode, AuthFailuresPerMinute: DefaultAuthFailuresPerMinute},
 		Telemetry:    Telemetry{Tracing: Tracing{SampleRatio: DefaultTracingSampleRatio, ServiceName: DefaultTracingServiceName}},
-		ControlPlane: ControlPlane{PollInterval: Duration(DefaultControlPlanePollInterval)},
+		ControlPlane: ControlPlane{PollInterval: Duration(DefaultControlPlanePollInterval), Credentials: defaultCredentials()},
 	}
 	if diff := cmp.Diff(want, cfg, cmp.Comparer(func(a, b Secret) bool { return a.Value() == b.Value() })); diff != "" {
 		t.Errorf("Config mismatch (-want +got):\n%s", diff)

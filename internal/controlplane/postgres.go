@@ -30,7 +30,7 @@ const poolConns = 4
 // tenantColumns and keyColumns are the columns scanTenant and scanKey
 // read, in order.
 const (
-	tenantColumns = "id, policy, rate_limit, budgets, created_at, updated_at, deleted_at, version"
+	tenantColumns = "id, policy, rate_limit, budgets, byok, created_at, updated_at, deleted_at, version"
 	keyColumns    = "id, tenant_id, hash, hint, tags, policy, rate_limit, expires_at, grace_until, created_at, updated_at, revoked_at, version"
 )
 
@@ -85,8 +85,12 @@ func dbErr(op string, err error) error {
 		switch pgErr.ConstraintName {
 		case "cp_keys_hash_key":
 			return ErrDuplicateHash
-		case "cp_keys_pkey", "cp_tenants_pkey":
+		case "cp_keys_pkey", "cp_tenants_pkey", "cp_credentials_pkey", "cp_admin_tokens_pkey":
 			return ErrDuplicateID
+		case "cp_admin_tokens_hash_key":
+			return ErrDuplicateHash
+		case "cp_credentials_active_provider":
+			return ErrDuplicateProvider
 		}
 	}
 	return fmt.Errorf("controlplane: %s: %w", op, err)
@@ -133,7 +137,7 @@ func scanTenant(r row) (Tenant, error) {
 		rate, budgets []byte
 		deleted       *time.Time
 	)
-	if err := r.Scan(&t.ID, &t.Policy, &rate, &budgets, &t.CreatedAt, &t.UpdatedAt, &deleted, &t.Version); err != nil {
+	if err := r.Scan(&t.ID, &t.Policy, &rate, &budgets, &t.BYOK, &t.CreatedAt, &t.UpdatedAt, &deleted, &t.Version); err != nil {
 		return Tenant{}, err
 	}
 	if deleted != nil {
@@ -211,7 +215,9 @@ func (s *PostgresStore) Changes(ctx context.Context, since int64) (Changes, erro
 		// move back (see Changes.Head).
 		var rowsMax int64
 		if err := tx.QueryRow(ctx, `SELECT greatest(coalesce((SELECT max(version) FROM cp_tenants), 0),
-	coalesce((SELECT max(version) FROM cp_keys), 0)), (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM cp_version)`).
+	coalesce((SELECT max(version) FROM cp_keys), 0), coalesce((SELECT max(version) FROM cp_credentials), 0),
+	coalesce((SELECT max(version) FROM cp_admin_tokens), 0)),
+	(SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM cp_version)`).
 			Scan(&rowsMax, &c.Head); err != nil {
 			return dbErr("read the version", err)
 		}
@@ -238,6 +244,24 @@ func (s *PostgresStore) Changes(ctx context.Context, since int64) (Changes, erro
 		if c.Keys, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Key, error) { return scanKey(r) }); err != nil {
 			return dbErr("read keys", err)
 		}
+		credWhere := "version > $1"
+		if since == 0 {
+			credWhere = "deleted_at IS NULL" //nolint:gosec // G101: a SQL condition, not a credential
+		}
+		rows, err = tx.Query(ctx, "SELECT "+credentialColumns+" FROM cp_credentials WHERE "+credWhere, args...)
+		if err != nil {
+			return dbErr("read credentials", err)
+		}
+		if c.Credentials, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Credential, error) { return scanCredential(r) }); err != nil {
+			return dbErr("read credentials", err)
+		}
+		rows, err = tx.Query(ctx, "SELECT "+adminTokenColumns+" FROM cp_admin_tokens WHERE "+keyWhere, args...)
+		if err != nil {
+			return dbErr("read admin tokens", err)
+		}
+		if c.AdminTokens, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (AdminToken, error) { return scanAdminToken(r) }); err != nil {
+			return dbErr("read admin tokens", err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -248,6 +272,12 @@ func (s *PostgresStore) Changes(ctx context.Context, since int64) (Changes, erro
 	}
 	for _, k := range c.Keys {
 		c.Version = max(c.Version, k.Version)
+	}
+	for _, cr := range c.Credentials {
+		c.Version = max(c.Version, cr.Version)
+	}
+	for _, t := range c.AdminTokens {
+		c.Version = max(c.Version, t.Version)
 	}
 	return c, nil
 }
@@ -297,8 +327,8 @@ func (s *PostgresStore) CreateTenant(ctx context.Context, t Tenant) (Tenant, err
 		if err != nil {
 			return err
 		}
-		out, err = scanTenant(tx.QueryRow(ctx, `INSERT INTO cp_tenants (id, policy, rate_limit, budgets, version)
-VALUES ($1, $2, $3, $4, $5) RETURNING `+tenantColumns, t.ID, t.Policy, rate, budgets, v))
+		out, err = scanTenant(tx.QueryRow(ctx, `INSERT INTO cp_tenants (id, policy, rate_limit, budgets, byok, version)
+VALUES ($1, $2, $3, $4, $5, $6) RETURNING `+tenantColumns, t.ID, t.Policy, rate, budgets, t.BYOK, v))
 		if err != nil {
 			return dbErr("create the tenant", err)
 		}
@@ -332,8 +362,8 @@ func (s *PostgresStore) UpdateTenant(ctx context.Context, id string, ifVersion i
 		if err != nil {
 			return err
 		}
-		out, err = scanTenant(tx.QueryRow(ctx, `UPDATE cp_tenants SET policy = $2, rate_limit = $3, budgets = $4,
-updated_at = now(), version = $5 WHERE id = $1 RETURNING `+tenantColumns, id, next.Policy, rate, budgets, v))
+		out, err = scanTenant(tx.QueryRow(ctx, `UPDATE cp_tenants SET policy = $2, rate_limit = $3, budgets = $4, byok = $5,
+updated_at = now(), version = $6 WHERE id = $1 RETURNING `+tenantColumns, id, next.Policy, rate, budgets, next.BYOK, v))
 		if err != nil {
 			return dbErr("update the tenant", err)
 		}
@@ -364,6 +394,14 @@ WHERE id = $1 RETURNING `+tenantColumns, id, v))
 		if _, err := tx.Exec(ctx, `UPDATE cp_keys SET revoked_at = now(), updated_at = now(), version = $2
 WHERE tenant_id = $1 AND revoked_at IS NULL`, id, v); err != nil {
 			return dbErr("revoke the tenant's keys", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE cp_admin_tokens SET revoked_at = now(), updated_at = now(), version = $2
+WHERE tenant_id = $1 AND revoked_at IS NULL`, id, v); err != nil {
+			return dbErr("revoke the tenant's admin tokens", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE cp_credentials SET deleted_at = now(), updated_at = now(), version = $2,
+ciphertext = '', nonce = '', wrapped_dek = '' WHERE tenant_id = $1 AND deleted_at IS NULL`, id, v); err != nil {
+			return dbErr("delete the tenant's credentials", err)
 		}
 		return nil
 	})

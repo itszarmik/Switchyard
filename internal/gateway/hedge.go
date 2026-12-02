@@ -203,7 +203,7 @@ func hedgeDelay(pol config.HedgingPolicy, h *health.Deployment, stream bool, est
 // returns -1 and the outcome to count: skipped_breaker,
 // skipped_saturated or skipped_cost for the first entry passed over so,
 // or skipped_no_candidate.
-func hedgeCandidate(p *plan, primary int, fits func(*planEntry) bool) (int, string) {
+func hedgeCandidate(p *plan, primary int, fits func(*planEntry) bool, byok *byokState) (int, string) {
 	pd := p.entries[primary].d
 	same, reason := -1, hedgeSkippedNoCandidate
 	for j := primary + 1; j < len(p.entries); j++ {
@@ -213,7 +213,7 @@ func hedgeCandidate(p *plan, primary int, fits func(*planEntry) bool) (int, stri
 		}
 		why := ""
 		switch {
-		case e.health.Skip() != "":
+		case e.health.SkipFor(byok.usesTenantKey(e.d)) != "":
 			why = hedgeSkippedBreaker
 		case e.prov.IsSaturated():
 			why = hedgeSkippedSaturated
@@ -266,7 +266,10 @@ type lane struct {
 	cancel context.CancelFunc
 	span   trace.Span
 	start  time.Time
-	sent   atomic.Bool
+	// startedAt is start on the gateway's clock (Options.Clock), which
+	// orders the credential health updates (P16 review B25).
+	startedAt time.Time
+	sent      atomic.Bool
 
 	// Set by run before the lane is sent to the race: the stream or
 	// response, or the failure; wait is the time to it.
@@ -501,7 +504,7 @@ func (r *hedgeRace) launch(stage stageFunc, id int32, idx int, adm health.Admiss
 	ctx, cancel := context.WithCancel(r.ctx)
 	l.ctx, l.span = tracing.Start(ctx, tracing.SpanUpstreamAttempt)
 	l.cancel = cancel
-	l.start = time.Now()
+	l.start, l.startedAt = time.Now(), r.g.now()
 	r.lanes[id-1] = l
 	r.running++
 	go l.run(&r.decided, r.results)
@@ -592,7 +595,7 @@ func (r *hedgeRace) fail(l *lane) attempt {
 			rec.sentPlainEst = max(rec.sentPlainEst, g.estimate(rec, l.e.d))
 		}
 	}
-	g.recordAttempt(r.ctx, rec, l.e, a, time.Since(l.start), r.chainOutcome(l, ""))
+	g.recordAttempt(r.ctx, rec, l.e, a, l.startedAt, time.Since(l.start), r.chainOutcome(l, ""))
 	r.endSpan(l, a)
 	return a
 }
@@ -644,7 +647,7 @@ func (r *hedgeRace) serve(w *lane) attempt {
 	served = true
 	w.e.prov.Release()
 	w.cancel()
-	g.recordAttempt(r.ctx, rec, w.e, a, time.Since(w.start), r.chainOutcome(w, ""))
+	g.recordAttempt(r.ctx, rec, w.e, a, w.startedAt, time.Since(w.start), r.chainOutcome(w, ""))
 	r.endSpan(w, a)
 	r.drain()
 	r.finish(r.outcome(w))
@@ -696,6 +699,14 @@ func (r *hedgeRace) recordLate(l *lane) {
 	if r.ctx.Err() != nil && (kind == providers.KindTimeout || kind == providers.KindTransport) {
 		res.Kind = providers.KindCanceled
 	}
+	if kind == providers.KindRateLimited {
+		var pe *providers.Error
+		if errors.As(l.err, &pe) {
+			res.RetryAfter = pe.RetryAfter
+		}
+	}
+	// As recordAttempt: refusals and rate limits are the key's (B1).
+	g.keyOutcome(r.rec, d, kind, l.err, l.startedAt, &res)
 	l.e.health.Done(l.adm, res)
 	if u := providers.BilledUsage(l.err); u != nil && l.sent.Load() {
 		t := usage.FromUsage(u)
@@ -703,7 +714,7 @@ func (r *hedgeRace) recordLate(l *lane) {
 			r.rec.billed = append(r.rec.billed, billedAttempt{d: d, tokens: t, cost: c})
 		}
 	}
-	g.metrics.upstreamRequests.WithLabelValues(d.Provider, d.Model.ID, string(kind)).Inc()
+	g.metrics.upstreamRequests.WithLabelValues(d.Provider, d.Model.ID, string(kind), r.rec.byok.keyLabel(d.Provider)).Inc()
 	g.metrics.upstreamDuration.WithLabelValues(d.Provider, d.Model.ID).Observe(time.Since(l.start).Seconds())
 	r.rec.addChain(d.ID, r.chainOutcome(l, string(kind)))
 	r.endSpan(l, attempt{kind: kind, err: l.err})
@@ -721,7 +732,7 @@ func (r *hedgeRace) recordLoser(l *lane) {
 	g, rec := r.g, r.rec
 	d := l.e.d
 	dur := time.Since(l.start)
-	g.metrics.upstreamRequests.WithLabelValues(d.Provider, d.Model.ID, string(providers.KindCanceled)).Inc()
+	g.metrics.upstreamRequests.WithLabelValues(d.Provider, d.Model.ID, string(providers.KindCanceled), rec.byok.keyLabel(d.Provider)).Inc()
 	g.metrics.upstreamDuration.WithLabelValues(d.Provider, d.Model.ID).Observe(dur.Seconds())
 	rec.addChain(d.ID, r.chainOutcome(l, string(providers.KindCanceled)))
 	if l.sent.Load() {
@@ -860,7 +871,7 @@ func (r *hedgeRace) tryHedge(stage stageFunc) {
 		count(hedgeSkippedBudget)
 		return
 	}
-	j, reason := hedgeCandidate(&rec.plan, r.h.primary, g.costFits(rec, pol, g.estimate(rec, p.e.d)))
+	j, reason := hedgeCandidate(&rec.plan, r.h.primary, g.costFits(rec, pol, g.estimate(rec, p.e.d)), rec.byok)
 	if j < 0 {
 		count(reason)
 		return
@@ -871,7 +882,7 @@ func (r *hedgeRace) tryHedge(stage stageFunc) {
 		count(hedgeSkippedSaturated)
 		return
 	}
-	adm, why := e.health.Admit(false)
+	adm, why := e.health.AdmitFor(false, rec.byok.usesTenantKey(e.d))
 	if why != "" {
 		e.prov.Release()
 		count(hedgeSkippedBreaker)
@@ -887,8 +898,20 @@ func (r *hedgeRace) tryHedge(stage stageFunc) {
 		count(hedgeSkippedBudget)
 		return
 	}
+	// A rejected tenant credential's one probe may be another request's.
+	// It is taken once the hedge budget allowed the hedge, and given back
+	// if the spend reservation refuses it, so a hedge that does not start
+	// never holds it.
+	if rec.byok.claim(e.d) != "" {
+		p.e.health.ReturnHedge()
+		e.prov.Release()
+		e.health.Done(adm, neutral)
+		count(hedgeSkippedBreaker)
+		return
+	}
 	reserved, ok := g.reserveHedge(r.ctx, rec, est)
 	if !ok {
+		rec.byok.unclaim(e.d)
 		p.e.health.ReturnHedge()
 		e.prov.Release()
 		e.health.Done(adm, neutral)

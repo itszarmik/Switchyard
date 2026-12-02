@@ -13,6 +13,7 @@ import (
 
 	"switchyard/internal/config"
 	"switchyard/internal/controlplane"
+	byoksecrets "switchyard/internal/secrets"
 	"switchyard/internal/server"
 )
 
@@ -74,6 +75,43 @@ type directory struct {
 	// current is the configuration in force, for the admin API, which
 	// reads it without mu.
 	current atomic.Pointer[config.Config]
+	// creds is the resolver of the database's credentials, or nil: a sync
+	// that deletes or replaces a credential drops its plaintext, a version
+	// regression drops everything, and its sweeper runs until stop.
+	creds     *byoksecrets.CredentialResolver
+	stopSweep context.CancelFunc
+}
+
+// useCredentials ties the resolver of tenant credentials to the
+// directory's lifecycle (see directory.creds).
+func (d *directory) useCredentials(r *byoksecrets.CredentialResolver) {
+	if r == nil {
+		return
+	}
+	d.creds = r
+	ctx, cancel := context.WithCancel(context.Background())
+	d.stopSweep = cancel
+	go r.Run(ctx)
+}
+
+// forgetChanged drops, from the resolver, the plaintext of the
+// credentials that next no longer has, or has with another payload, than
+// prev: a key deleted or replaced through any replica leaves this one's
+// memory at its next sync, and its payload is tombstoned, so a request
+// still on the previous directory cannot cache it again (P16 review A30).
+// A rewrap, which bumps the version but keeps the payload, keeps it (A20):
+// the resolver serves it on, with no KMS call. The caller holds d.mu, and
+// has published next's directory already.
+func (d *directory) forgetChanged(prev, next *controlplane.Data) {
+	if d.creds == nil || prev == nil {
+		return
+	}
+	for k, c := range prev.Credentials {
+		if n := next.Credentials[k]; n == nil || !n.SamePayload(c) {
+			ref := c.Ref()
+			d.creds.ForgetRef(&ref)
+		}
+	}
 }
 
 // newDirectory builds the directory of cfg's tenants, before the control
@@ -120,8 +158,12 @@ func (d *directory) setConfig(cfg *config.Config) {
 func (d *directory) setData(data *controlplane.Data) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	prev := d.data
 	d.data = data
+	// The new directory first, so that no request starting after the
+	// Forget can still pick a forgotten credential (P16 review A30).
 	d.holder.Store(d.build(d.holder.Load()))
+	d.forgetChanged(prev, data)
 }
 
 // start starts the control plane's Syncer on cp, when the control plane
@@ -131,10 +173,16 @@ func (d *directory) start(cp controlPlaneStorage, cfg *config.Config) error {
 	if cp.store == nil {
 		return nil
 	}
-	d.syncer = controlplane.NewSyncer(controlplane.SyncerOptions{
+	o := controlplane.SyncerOptions{
 		Source: cp.store, Listener: cp.listener, PollInterval: cfg.ControlPlane.PollInterval.Std(),
 		Publish: d.setData, Metrics: d.metrics, Logger: d.log, Now: d.now,
-	})
+	}
+	if d.creds != nil {
+		// Decrypted credentials of versions the database no longer has
+		// must not survive a restore or failover.
+		o.OnRegression = d.creds.Reset
+	}
+	d.syncer = controlplane.NewSyncer(o)
 	ctx, cancel := context.WithTimeout(context.Background(), controlPlaneStartTimeout)
 	defer cancel()
 	if err := d.syncer.Start(ctx); err != nil {
@@ -156,19 +204,29 @@ func (d *directory) ready(context.Context) error {
 	return nil
 }
 
-// stop stops the Syncer.
+// stop stops the Syncer and the credentials' sweeper.
 func (d *directory) stop() {
 	if d.syncer != nil {
 		d.syncer.Close()
 	}
+	if d.stopSweep != nil {
+		d.stopSweep()
+	}
 }
 
-// adminRoutes registers the control plane's admin API on srv.
-func (d *directory) adminRoutes(srv *server.Server, cp controlPlaneStorage) {
-	admin := controlplane.NewAdmin(controlplane.AdminOptions{
-		Store: cp.store, Config: d.current.Load, Directory: d.holder.Load, Syncer: d.syncer, Now: d.now,
-	})
+// adminRoutes registers the control plane's admin API on srv, the routes
+// tenant admin tokens may use with HandleAdminTenant, which take them, and
+// the operator's with HandleAdmin, which refuses them. byok holds the
+// credentials' settings (bring your own key).
+func (d *directory) adminRoutes(srv *server.Server, cp controlPlaneStorage, byok controlplane.AdminOptions) {
+	o := byok
+	o.Store, o.Config, o.Directory, o.Syncer, o.Now = cp.store, d.current.Load, d.holder.Load, d.syncer, d.now
+	admin := controlplane.NewAdmin(o)
 	for _, r := range admin.Routes() {
+		if r.Tenant {
+			srv.HandleAdminTenant(r.Pattern, r.Handler)
+			continue
+		}
 		srv.HandleAdmin(r.Pattern, r.Handler)
 	}
 }

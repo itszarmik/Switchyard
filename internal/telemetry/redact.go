@@ -47,8 +47,15 @@ var credentialPatterns = [...]credentialPattern{
 	{regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9\-._~+/]{8,}=*`), "Bearer " + Redacted},
 	// OpenAI and Anthropic keys (sk-…, sk-proj-…, sk-ant-…).
 	{regexp.MustCompile(`sk-[A-Za-z0-9_-]{16,}`), Redacted},
-	// Switchyard gateway keys.
-	{regexp.MustCompile(`sy_[A-Za-z0-9_-]{20,}`), Redacted},
+	// Switchyard gateway keys and tenant admin tokens.
+	{regexp.MustCompile(`sya?_[A-Za-z0-9_-]{20,}`), Redacted},
+	// HashiCorp Vault tokens (service, batch and recovery), and their
+	// legacy form before Vault 1.10: s., b. or r. and exactly 24
+	// alphanumerics, standing alone.
+	{regexp.MustCompile(`hv[sbr]\.[A-Za-z0-9_-]{20,}`), Redacted},
+	{regexp.MustCompile(`\b[sbr]\.[A-Za-z0-9]{24}\b`), Redacted},
+	// Google OAuth access tokens (Cloud KMS).
+	{regexp.MustCompile(`ya29\.[A-Za-z0-9_-]{20,}`), Redacted},
 	// Google API keys.
 	{regexp.MustCompile(`AIza[0-9A-Za-z_-]{30,}`), Redacted},
 	// The password in URL userinfo: scheme://user:PASSWORD@. The password
@@ -67,8 +74,8 @@ var credentialPatterns = [...]credentialPattern{
 //     whose key, field name or json tag is sensitive, such as the
 //     Authorization entry of an http.Header; such a value is replaced by its
 //     JSON encoding with those entries redacted;
-//   - credential-shaped substrings (bearer tokens, sk-…, sy_…, AIza… keys and
-//     URL passwords) in the message, string values, error texts, Stringer
+//   - credential-shaped substrings (bearer tokens, sk-…, sy_…, sya_…, AIza…
+//     keys, Vault tokens, Google access tokens and URL passwords) in the message, string values, error texts, Stringer
 //     output and the JSON encoding of other values;
 //   - every occurrence of the given secret values that are at least 8 bytes
 //     long, including their JSON-escaped forms.
@@ -606,9 +613,38 @@ func jsonName(f reflect.StructField) string {
 func mayContainCredential(s string) bool {
 	return strings.Contains(s, "sk-") ||
 		strings.Contains(s, "sy_") ||
+		strings.Contains(s, "sya_") ||
 		strings.Contains(s, "AIza") ||
+		strings.Contains(s, "hvs.") || strings.Contains(s, "hvb.") || strings.Contains(s, "hvr.") ||
+		hasLegacyVaultToken(s) ||
+		strings.Contains(s, "ya29.") ||
 		strings.Contains(s, "://") ||
 		containsBearer(s)
+}
+
+// hasLegacyVaultToken reports whether s may hold a pre-1.10 Vault token:
+// "s.", "b." or "r." followed by 24 alphanumerics, the prefix letter not
+// preceded by a letter or digit. It is the cheap prefilter of that
+// pattern; ordinary text ("its. ...") does not pass it.
+func hasLegacyVaultToken(s string) bool {
+	for i := 0; i+26 <= len(s); i++ {
+		c := s[i]
+		if (c != 's' && c != 'b' && c != 'r') || s[i+1] != '.' || (i > 0 && isAlnum(s[i-1])) {
+			continue
+		}
+		n := 0
+		for n < 24 && isAlnum(s[i+2+n]) {
+			n++
+		}
+		if n == 24 && (i+26 == len(s) || !isAlnum(s[i+26])) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 // containsBearer reports whether s contains "bearer" in any ASCII case.
@@ -630,14 +666,14 @@ func isSensitiveKey(key string) bool {
 	case "authorization", "proxyauthorization", "cookie", "setcookie",
 		"apikey", "xapikey", "password", "passwd", "secret", "clientsecret",
 		"token", "accesstoken", "refreshtoken", "idtoken", "bearertoken",
-		"authtoken", "xauthtoken", "dsn", "privatekey":
+		"authtoken", "xauthtoken", "dsn", "privatekey", "xvaulttoken", "vaulttoken":
 		return true
 	}
 	// Deliberately no "token" suffix: input_tokens and first_token are not
 	// secrets.
 	for _, suffix := range [...]string{
 		"apikey", "secret", "password", "passwd", "privatekey",
-		"secretkey", "accesskey", "signingkey", "sessiontoken",
+		"secretkey", "accesskey", "signingkey", "sessiontoken", "securitytoken",
 		"credential", "credentials", "passphrase", "databaseurl",
 	} {
 		if len(k) >= len(suffix) && string(k[len(k)-len(suffix):]) == suffix {

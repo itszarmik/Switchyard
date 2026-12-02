@@ -27,7 +27,7 @@ defaults, then the file and its includes, then the environment overrides
 
 **Reload.** SIGHUP or `POST /admin/v1/reload` applies a changed file
 without a restart, except for these keys and everything under them, which
-are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `prompt_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`, `control_plane.enabled`. So do the
+are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `prompt_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`, `control_plane.enabled`, `control_plane.credentials`. So do the
 features a reload turns on that are built only at startup: the semantic
 cache (`policies[].cache.semantic`), shadow sampling
 (`policies[].shadow.sample_rate`) and, with `storage.mode: redis`, a
@@ -206,6 +206,8 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `tenants[].rate_limit.requests_per_minute` | integer | - | `requests_per_minute` is the sustained request rate, enforced with GCRA. 0 means unlimited. |
 | `tenants[].rate_limit.burst` | integer | `requests_per_minute` / 6 (ten seconds' worth), at least 1 | `burst` is how many requests may arrive at once on top of the sustained rate. Default: `requests_per_minute` / 6 (ten seconds' worth), at least 1. |
 | `tenants[].rate_limit.max_concurrent_streams` | integer | - | `max_concurrent_streams` caps the key's in-flight streaming requests. 0 means unlimited. |
+| `tenants[].byok` | string | `off` | `byok` is how the tenant's requests use its own provider keys (bring your own key, DESIGN §16.2): off (the operator's keys only), preferred (the tenant's key on a provider it has one for, the operator's elsewhere) or required (only providers the tenant has a key for; the operator's keys are never used for it). Default off. In preferred and required mode a credential that exists but cannot be decrypted makes its provider ineligible: the gateway never falls back to the operator's key. |
+| `tenants[].credentials` | map of string to secret | - | `credentials` are the tenant's own provider API keys, by provider id, used as `byok` says. Use ${VAR} or ${file:...}. A database tenant's credentials are managed through the admin API instead. |
 
 ## routing
 
@@ -436,3 +438,36 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `control_plane.enabled` | boolean | `false` | `enabled` turns the control plane on. It requires storage.ledger.driver postgres, whose database holds the tenants and keys. Changing it needs a restart. Default false: the admin API then lists the configuration's tenants and keys, and its writes answer 404 control_plane_disabled. |
 | `control_plane.poll_interval` | duration | `5s` | `poll_interval` is how often each replica reads the changes since its last sync, the safety net under Postgres LISTEN/NOTIFY: a lost notification, or a connection pooler that drops LISTEN, delays a change by at most this long. At least 100ms. Default 5s. |
 | `control_plane.max_staleness` | duration | `0` | `max_staleness`, when set, refuses the control plane's keys once the replica's last successful sync started longer ago than this: for operators who prefer refusing a key to serving one that may have been revoked during a database outage. Such a request gets 503 control_plane_stale with Retry-After, and does not count as a failed authentication, so the configuration's keys keep working, from the same client address too. At least 1s and at least 3 × poll_interval. Default 0: a replica keeps serving its last directory however old it is. |
+| `control_plane.credentials` | object | - | `credentials` configures the tenants' own provider keys stored in the database (bring your own key, DESIGN §16.2): the key management service whose key encrypts them, and the cache of their plaintext. Without kms.backend, the admin API refuses to store credentials (503 credentials_unavailable); the configuration's tenants can still declare theirs (tenants[].credentials). Changing it needs a restart. |
+| `control_plane.credentials.kms` | object | - | `kms` is the key management service that wraps the data keys. |
+| `control_plane.credentials.kms.backend` | string | - | `backend` is local, vault, aws or gcp; empty turns database credentials off. |
+| `control_plane.credentials.kms.timeout` | duration | `5s` | `timeout` bounds each call to the key management service, and to its token endpoint. Default 5s. |
+| `control_plane.credentials.kms.local` | object | - | `local` holds key-encryption keys in this file (or the files and variables it references): for development and small installations. |
+| `control_plane.credentials.kms.local.keys` | list of objects | - | `keys` are the key-encryption keys, each a base64-encoded 32-byte key with an id. Keep the old ones listed after a rotation, until a rewrap has moved every credential to the active key. |
+| `control_plane.credentials.kms.local.keys[].id` | string | - | `id` names the key; it is stored with every credential it wraps. Same rules as `provider.id`. |
+| `control_plane.credentials.kms.local.keys[].key` | secret | - | `key` is 32 random bytes, base64-encoded (`openssl rand -base64 32`); use ${file:...} or ${VAR}, never a literal. |
+| `control_plane.credentials.kms.local.active` | string | - | `active` is the id of the key that wraps new data keys. |
+| `control_plane.credentials.kms.vault` | object | - | `vault` configures the backend of HashiCorp's Transit secrets engine. |
+| `control_plane.credentials.kms.vault.address` | string | - | `address` is the server's base URL, such as https://vault.internal:8200. |
+| `control_plane.credentials.kms.vault.token` | secret | - | `token` authenticates to the server. Give it or token_file. |
+| `control_plane.credentials.kms.vault.token_file` | string | - | `token_file` is a file holding the token, read again every 30 seconds and after a refusal (an agent's sink). |
+| `control_plane.credentials.kms.vault.namespace` | string | - | `namespace` is the Enterprise namespace, sent as X-Vault-Namespace; empty sends none. |
+| `control_plane.credentials.kms.vault.mount` | string | `transit` | `mount` is the Transit engine's mount path. Default transit. |
+| `control_plane.credentials.kms.vault.key` | string | - | `key` is the Transit key's name. |
+| `control_plane.credentials.kms.vault.insecure_http` | boolean | `false` | `insecure_http` allows an http:// address on a host other than loopback: the token and the data keys then cross the network in the clear. Default false; the gateway logs a warning at startup when it is set. |
+| `control_plane.credentials.kms.aws` | object | - | `aws` configures the backend of Amazon's key management service, called with SigV4 signatures. |
+| `control_plane.credentials.kms.aws.key_id` | string | - | `key_id` is the key's ARN, or an alias ARN or name (alias/...). |
+| `control_plane.credentials.kms.aws.region` | string | - | `region` is the key's region, such as eu-west-1. |
+| `control_plane.credentials.kms.aws.endpoint` | string | `https://kms.<region>.amazonaws.com` | `endpoint` overrides the service endpoint, for a VPC endpoint. Default https://kms.&lt;region&gt;.amazonaws.com. |
+| `control_plane.credentials.kms.aws.sts_endpoint` | string | `https://sts.<region>.amazonaws.com` | `sts_endpoint` overrides the STS endpoint web identity uses. Default https://sts.&lt;region&gt;.amazonaws.com. |
+| `control_plane.credentials.kms.aws.previous_key_ids` | list of strings | `none` | `previous_key_ids` are the ARNs (or key ids) of keys that wrapped credentials before key_id did, which they may still be decrypted with until a rewrap moves them. Not aliases: a credential records the key ARN that wrapped it, so list the keys an alias pointed to. A credential under any other key is refused (fail closed). Default none: the configured key only (with key_id an alias, any key of its account and region). |
+| `control_plane.credentials.kms.aws.insecure_http` | boolean | `false` | `insecure_http` allows http:// endpoints on hosts other than loopback. Default false; logged at startup when set. |
+| `control_plane.credentials.kms.gcp` | object | - | `gcp` configures the backend of Google Cloud's key management service. |
+| `control_plane.credentials.kms.gcp.key` | string | - | `key` is the crypto key's resource name, projects/P/locations/L/keyRings/R/cryptoKeys/K. |
+| `control_plane.credentials.kms.gcp.endpoint` | string | `https://cloudkms.googleapis.com` | `endpoint` overrides the service endpoint. Default https://cloudkms.googleapis.com. |
+| `control_plane.credentials.kms.gcp.credentials_file` | string | - | `credentials_file` is a service-account JSON key file. |
+| `control_plane.credentials.kms.gcp.metadata_endpoint` | string | `http://metadata.google.internal` | `metadata_endpoint` overrides the metadata server's base URL. Default http://metadata.google.internal. |
+| `control_plane.credentials.kms.gcp.previous_key_ids` | list of strings | `none` | `previous_key_ids` are the resource names of crypto keys that wrapped credentials before key did, which they may still be decrypted with until a rewrap moves them. A credential under any other key is refused (fail closed). Default none: the configured key only. |
+| `control_plane.credentials.kms.gcp.insecure_http` | boolean | `false` | `insecure_http` allows an http:// endpoint (or a key file's token_uri) on a host other than loopback; the metadata server is plain http by design and is always allowed. Default false; logged at startup when set. |
+| `control_plane.credentials.cache_ttl` | duration | `10m` | `cache_ttl` is how long a replica keeps a decrypted credential before decrypting it again. While the key management service fails, a cached credential is served for up to one more cache_ttl. Default 10m. |
+| `control_plane.credentials.recheck_interval` | duration | `5m` | `recheck_interval` is how long a credential the provider rejected (401 or 403) stays out of routing before one request may try it again; replacing the credential ends it at once. Default 5m. |

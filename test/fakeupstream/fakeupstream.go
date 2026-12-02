@@ -116,6 +116,9 @@ type Options struct {
 	// APIKey, when set, must be presented as "Authorization: Bearer APIKey";
 	// any other value gets OpenAI's 401 invalid_api_key.
 	APIKey string
+	// ExtraKeys are more keys accepted besides APIKey, such as tenants'
+	// own keys (bring your own key).
+	ExtraKeys []string
 	// DisableRecording turns request recording off, for load tests.
 	DisableRecording bool
 	// Embed, when set, makes the fake serve POST /v1/embeddings: each
@@ -183,9 +186,11 @@ type Server struct {
 
 	mu       sync.Mutex
 	behavior Behavior
-	queue    []Behavior // per-request behaviors, see Sequence
-	records  []*record
-	changed  chan struct{} // closed and replaced whenever a request is recorded
+	// keyStatus holds the statuses SetKeyStatus set, by key.
+	keyStatus map[string]int
+	queue     []Behavior // per-request behaviors, see Sequence
+	records   []*record
+	changed   chan struct{} // closed and replaced whenever a request is recorded
 }
 
 // New starts a fake upstream. Call Close when done with it.
@@ -434,6 +439,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		out.error(http.StatusRequestEntityTooLarge, apiError{message: "Request body too large.", typ: typeInvalidRequest})
 	case !s.authorized(r):
 		out.error(http.StatusUnauthorized, s.authError(r))
+	case s.keyStatusOf(r) == http.StatusTooManyRequests:
+		w.Header().Set("Retry-After", "1")
+		out.error(http.StatusTooManyRequests, apiError{message: "Rate limit reached for this key.", typ: "requests", code: "rate_limit_exceeded"})
+	case s.keyStatusOf(r) != 0:
+		out.error(s.keyStatusOf(r), s.authError(r))
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
 		s.chat(r.Context(), out, body)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/responses":
@@ -450,12 +460,50 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// authorized checks the bearer key when Options.APIKey is set.
+// authorized checks the bearer key when Options.APIKey is set: APIKey or
+// one of ExtraKeys.
 func (s *Server) authorized(r *http.Request) bool {
 	if s.opts.APIKey == "" {
 		return true
 	}
-	return r.Header.Get("Authorization") == "Bearer "+s.opts.APIKey
+	got := r.Header.Get("Authorization")
+	if got == "Bearer "+s.opts.APIKey {
+		return true
+	}
+	for _, k := range s.opts.ExtraKeys {
+		if got == "Bearer "+k {
+			return true
+		}
+	}
+	return false
+}
+
+// SetKeyStatus makes every chat completion presented with key answer
+// status from now on (0 turns it off), with Retry-After: 1 on a 429: a
+// provider that refuses, or rate-limits, one customer's key and not the
+// others'.
+func (s *Server) SetKeyStatus(key string, status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keyStatus == nil {
+		s.keyStatus = map[string]int{}
+	}
+	if status == 0 {
+		delete(s.keyStatus, key)
+		return
+	}
+	s.keyStatus[key] = status
+}
+
+// keyStatusOf returns the status SetKeyStatus set for the request's key.
+func (s *Server) keyStatusOf(r *http.Request) int {
+	key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keyStatus[key]
 }
 
 // authError is OpenAI's 401. Like OpenAI, it echoes a masked form of the

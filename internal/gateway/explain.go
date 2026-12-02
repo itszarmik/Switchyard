@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"switchyard/internal/router"
 	"switchyard/internal/schema"
@@ -77,7 +78,8 @@ func (g *snapshot) explain(ctx context.Context, caller *record, header http.Head
 		return nil, nil, invalidTags()
 	}
 	ex := &headerOnly{h: header}
-	rec := &record{tenant: caller.tenant, keyID: caller.keyID, tags: tags, caller: caller.caller, scopes: caller.scopes}
+	rec := &record{ctx: ctx, tenant: caller.tenant, keyID: caller.keyID, tags: tags, caller: caller.caller, scopes: caller.scopes, dryRun: true}
+	rec.byok = g.newByok(ctx, rec)
 	var rr routeRequest
 	endpoint := EndpointChatCompletions
 	var shimErr *schema.RequestError
@@ -120,6 +122,12 @@ func (g *snapshot) explain(ctx context.Context, caller *record, header http.Head
 		return nil, rt, e
 	}
 	exp := rt.full.Explanation
+	for i := range exp.Candidates {
+		c := &exp.Candidates[i]
+		if at := strings.LastIndexByte(c.Deployment, '@'); at >= 0 {
+			c.Credential = rec.byok.source(c.Deployment[at+1:])
+		}
+	}
 	if rt.eff.Hedging.Enabled {
 		exp.Hedging = g.explainHedge(rt, rr.stream, sideFx)
 	}
@@ -178,7 +186,7 @@ func (g *snapshot) explainHedge(rt *routed, stream, sideFx bool) *router.Hedging
 	if ok {
 		info.DelayMs, info.DelaySource = ms(delay), source
 	}
-	if j, _ := hedgeCandidate(&p, 0, g.costFits(rec, pol, g.estimate(rec, primary.d))); j >= 0 {
+	if j, _ := hedgeCandidate(&p, 0, g.costFits(rec, pol, g.estimate(rec, primary.d)), rec.byok); j >= 0 {
 		info.Candidate = p.entries[j].d.ID
 	}
 	ka := g.routing.StreamKeepalive.Std()

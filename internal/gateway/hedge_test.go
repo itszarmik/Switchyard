@@ -123,7 +123,7 @@ func TestHedgeSlowPrimary(t *testing.T) {
 			if hedgeCount(t, e, "m@a", hedgeLaunched) != 1 || hedgeCount(t, e, "m@a", hedgeWonHedge) != 1 {
 				t.Errorf("hedges: launched %v, won_hedge %v", hedgeCount(t, e, "m@a", hedgeLaunched), hedgeCount(t, e, "m@a", hedgeWonHedge))
 			}
-			if got := metricValue(t, e.reg, "switchyard_upstream_requests_total", "m", "canceled", "a"); got != 1 {
+			if got := metricValue(t, e.reg, "switchyard_upstream_requests_total", "operator", "m", "canceled", "a"); got != 1 {
 				t.Errorf("upstream_requests_total{a, canceled} = %v", got)
 			}
 		})

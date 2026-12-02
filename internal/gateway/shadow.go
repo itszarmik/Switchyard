@@ -87,6 +87,10 @@ func (g *snapshot) decideShadow(rec *record, rt *routed) {
 	switch {
 	case g.shadow == nil || rec.dryRun || !rec.authenticated || !(rate > 0):
 		return
+	case rec.byok.required():
+		// Shadow calls and the judge use the operator's keys, which a
+		// tenant requiring its own must never be charged to.
+		return
 	case rt.observe() && (rt.shadow == nil || rt.baseline == nil || rt.shadow.Model.ID == rt.baseline.ID):
 		return
 	case !rt.observe() && !rt.auto && !substitutes(rt):

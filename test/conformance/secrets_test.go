@@ -46,6 +46,15 @@ const (
 	leakRotatedBadKey      = "rotbad-Gl9Hm3In7Jo2Kp6Lq4"
 	leakRotatedAdminToken  = "rot+Adm1n/Tok=Mr5Ns9Ot3+Pu8Qv2Rw"
 	leakSignalAdminToken   = "sig+Adm1n/Tok=Pu8Qv2Rw6+Sx4Ty8Uz1Va"
+	// Bring your own key (DESIGN §16.2): a tenant's own provider keys, one
+	// the upstream accepts and one it refuses, the local KMS's
+	// key-encryption key, and a tenant admin token presented to the
+	// admin API (the database's credentials and tokens, and the remote
+	// KMS backends' tokens, are scanned in test/integration).
+	leakTenantKey      = "tenantkey-Nb4Vc8Xz2Lk6Jh1Gf5"
+	leakTenantBadKey   = "tenantbad-Ty7Ur3Ie9Wo5Qp1As6"
+	leakKEK            = "a2VrLXNlY3JldC1Wbjc4Rm4zMmJ5dGVzMDEyMzQ1Njc="
+	leakTenantAdminTok = "sya_TenAdm1nTok-Mq3Wr7Ez1Xc5Vb9Nt2Hy6"
 )
 
 // leakScan collects everything a gateway run exposes, labeled, and
@@ -227,7 +236,7 @@ func TestNoSecretsLeak(t *testing.T) {
 	// The upstreams: one that accepts the provider key, one that always
 	// fails. A provider configured with the wrong key gets a 401 from the
 	// first.
-	good := fakeupstream.New(fakeupstream.Options{APIKey: leakProviderKey})
+	good := fakeupstream.New(fakeupstream.Options{APIKey: leakProviderKey, ExtraKeys: []string{leakTenantKey}})
 	t.Cleanup(good.Close)
 	broken := fakeupstream.New(fakeupstream.Options{})
 	t.Cleanup(broken.Close)
@@ -258,6 +267,10 @@ func TestNoSecretsLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tenantKey, tenantHash, err := harness.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
 	wrongKey, _, err := harness.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -265,23 +278,28 @@ func TestNoSecretsLeak(t *testing.T) {
 	dsn := "postgres://switchyard:" + leakDSNPassword + "@" + closedAddr(t) + "/switchyard?sslmode=disable"
 
 	secrets := map[string]string{
-		"provider api_key":       leakProviderKey,
-		"wrong provider api_key": leakWrongProviderKey,
-		"state Redis URL":        stateURL,
-		"state Redis password":   leakStatePassword,
-		"cache Redis URL":        cacheURL,
-		"cache Redis password":   leakCachePassword,
-		"DSN":                    dsn,
-		"DSN password":           leakDSNPassword,
-		"admin token":            leakAdminToken,
-		"tracing endpoint":       tracingEndpoint,
-		"tracing password":       leakTracingPassword,
-		"gateway key":            key,
-		"rotated provider key":   leakRotatedProviderKey,
-		"rotated wrong key":      leakRotatedBadKey,
-		"rotated admin token":    leakRotatedAdminToken,
-		"SIGHUP admin token":     leakSignalAdminToken,
-		"rejected gateway key":   wrongKey,
+		"provider api_key":          leakProviderKey,
+		"wrong provider api_key":    leakWrongProviderKey,
+		"state Redis URL":           stateURL,
+		"state Redis password":      leakStatePassword,
+		"cache Redis URL":           cacheURL,
+		"cache Redis password":      leakCachePassword,
+		"DSN":                       dsn,
+		"DSN password":              leakDSNPassword,
+		"admin token":               leakAdminToken,
+		"tracing endpoint":          tracingEndpoint,
+		"tracing password":          leakTracingPassword,
+		"gateway key":               key,
+		"rotated provider key":      leakRotatedProviderKey,
+		"rotated wrong key":         leakRotatedBadKey,
+		"rotated admin token":       leakRotatedAdminToken,
+		"SIGHUP admin token":        leakSignalAdminToken,
+		"rejected gateway key":      wrongKey,
+		"BYOK tenant's gateway key": tenantKey,
+		"tenant provider key":       leakTenantKey,
+		"refused tenant key":        leakTenantBadKey,
+		"local KEK":                 leakKEK,
+		"tenant admin token":        leakTenantAdminTok,
 	}
 	env := []string{
 		"SECRET_PROVIDER_KEY=" + leakProviderKey,
@@ -291,6 +309,9 @@ func TestNoSecretsLeak(t *testing.T) {
 		"SECRET_ADMIN_TOKEN=" + leakAdminToken,
 		"SECRET_TRACING_ENDPOINT=" + tracingEndpoint,
 		"SECRET_DSN=" + dsn,
+		"SECRET_TENANT_KEY=" + leakTenantKey,
+		"SECRET_TENANT_BAD_KEY=" + leakTenantBadKey,
+		"SECRET_KEK=" + leakKEK,
 	}
 
 	dir := t.TempDir()
@@ -378,7 +399,14 @@ tenants:
   - id: t1
     keys: [{id: k1, hash: %[3]q}]
     budgets: [{scope: tenant, window: day, limit_usd: "100"}]
-%[7]s`, good.BaseURL(), broken.BaseURL(), hash, adminToken, brokenKey, badKey, extra))
+  - id: t2
+    byok: preferred
+    credentials: {good: "${SECRET_TENANT_KEY}", badkey: "${SECRET_TENANT_BAD_KEY}"}
+    keys: [{id: k2, hash: %[8]q}]
+control_plane:
+  credentials:
+    kms: {backend: local, local: {active: k1, keys: [{id: k1, key: "${SECRET_KEK}"}]}}
+%[7]s`, good.BaseURL(), broken.BaseURL(), hash, adminToken, brokenKey, badKey, extra, tenantHash))
 	}
 	cfg := config("${SECRET_ADMIN_TOKEN}", "${SECRET_PROVIDER_KEY}", "${SECRET_WRONG_PROVIDER_KEY}", "")
 
@@ -476,6 +504,15 @@ tenants:
 		{"admin cache purge without the token", http.MethodPost, g.AdminURL + "/admin/v1/cache/purge", "", `{"tenant":"t1"}`, http.StatusUnauthorized},
 		{"reload without the token", http.MethodPost, g.AdminURL + "/admin/v1/reload", "", "", http.StatusUnauthorized},
 		{"reload with the provider key as the token", http.MethodPost, g.AdminURL + "/admin/v1/reload", "Bearer " + leakProviderKey, "", http.StatusUnauthorized},
+		{"BYOK success with the tenant's key", http.MethodPost, completions, "Bearer " + tenantKey, chat("m-ok", false), http.StatusOK},
+		{"BYOK stream with the tenant's key", http.MethodPost, completions, "Bearer " + tenantKey, chat("m-ok", true), http.StatusOK},
+		{"BYOK upstream 401 of the tenant's key", http.MethodPost, completions, "Bearer " + tenantKey, chat("m-401", false), 0},
+		{"BYOK refused key skipped", http.MethodPost, completions, "Bearer " + tenantKey, chat("m-401", false), 0},
+		{"explain as the BYOK tenant", http.MethodPost, g.PublicURL + "/switchyard/v1/route/explain", "Bearer " + tenantKey, chat("m-ok", false), 0},
+		{"a tenant admin token on an operator route", http.MethodGet, g.AdminURL + "/admin/v1/providers", "Bearer " + leakTenantAdminTok, "", http.StatusUnauthorized},
+		{"a tenant admin token on a tenant route", http.MethodGet, g.AdminURL + "/admin/v1/tenants/t2/credentials", "Bearer " + leakTenantAdminTok, "", http.StatusUnauthorized},
+		{"credentials of a config tenant", http.MethodGet, g.AdminURL + "/admin/v1/tenants/t2/credentials", adminBearer, "", 0},
+		{"a credential write without the control plane", http.MethodPost, g.AdminURL + "/admin/v1/tenants/t2/credentials", adminBearer, `{"provider":"good","api_key":"` + leakTenantBadKey + `"}`, 0},
 		{"metrics", http.MethodGet, g.AdminURL + "/metrics", "", "", http.StatusOK},
 	}
 	runSteps := func(steps []step) {

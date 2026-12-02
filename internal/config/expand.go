@@ -280,11 +280,14 @@ const (
 var secretPaths = secretFieldPaths(reflect.TypeFor[Config](), "", map[string]bool{})
 
 // secretFieldPaths adds to out the path of every Secret field of t, which
-// is at path, and returns out. Maps are not walked: no map holds a secret.
+// is at path, and returns out. A map's values are at path + ".*" (see
+// secretPlaceholder), such as "tenants[].credentials.*".
 func secretFieldPaths(t reflect.Type, path string, out map[string]bool) map[string]bool {
 	switch {
 	case t == secretType:
 		out[path] = true
+	case t.Kind() == reflect.Map:
+		secretFieldPaths(t.Elem(), path+".*", out)
 	case t.Kind() == reflect.Struct:
 		for i := range t.NumField() {
 			if f := t.Field(i); f.IsExported() {
@@ -324,8 +327,13 @@ func indexFree(path string) string {
 // reference resolves as usual. whole reports that the reference is the
 // whole value.
 func secretPlaceholder(path string, whole bool) string {
-	if !secretPaths[indexFree(path)] {
-		return ""
+	free := indexFree(path)
+	if !secretPaths[free] {
+		// A map's value: its key is any.
+		i := strings.LastIndexByte(free, '.')
+		if i < 0 || !secretPaths[free[:i]+".*"] {
+			return ""
+		}
 	}
 	if whole {
 		switch path {

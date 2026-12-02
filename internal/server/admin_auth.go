@@ -35,11 +35,16 @@ func isAdminAPI(pattern string) bool {
 }
 
 // requireAdminToken wraps h so that, while an admin token is set, a
-// request must carry it as "Authorization: Bearer <token>" (the scheme in
-// any case). The comparison is of SHA-256 digests in constant time, so
-// neither the token's bytes nor its length leak through timing. A missing,
-// repeated, malformed or wrong header gets 401 invalid_admin_token, with
-// WWW-Authenticate: Bearer; the body is not read. With an admin guard
+// request must carry it, or a tenant admin token (see SetTenantTokens), as
+// "Authorization: Bearer <token>" (the scheme in any case). The operator's
+// token is compared as SHA-256 digests in constant time, so neither its
+// bytes nor its length leak through timing; a tenant token ("sya_…") is
+// looked up by its hash. The request's AdminActor (ActorFrom) is the
+// operator or the token's tenant. A missing, repeated, malformed, wrong,
+// revoked or expired token gets 401 invalid_admin_token, with
+// WWW-Authenticate: Bearer; the body is not read. A tenant token refused
+// because the control plane's data is stale gets 503 control_plane_stale
+// with Retry-After, and does not count as a failure. With an admin guard
 // (SetAdminGuard), every checked request is reported to it first, and one
 // it refuses gets its 429 instead, with no log line.
 func (s *Server) requireAdminToken(h http.Handler) http.Handler {
@@ -47,12 +52,23 @@ func (s *Server) requireAdminToken(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := s.adminToken.Load()
 		if want == nil {
-			h.ServeHTTP(w, r)
+			h.ServeHTTP(w, r.WithContext(WithActor(r.Context(), AdminActor{})))
 			return
 		}
 		token, ok := adminBearer(r.Header)
 		got := sha256.Sum256([]byte(token))
-		ok = subtle.ConstantTimeCompare(got[:], want[:]) == 1 && ok
+		operator := subtle.ConstantTimeCompare(got[:], want[:]) == 1 && ok
+		actor, res := AdminActor{}, TokenUnknown
+		if ok && !operator {
+			actor, res = s.tenantToken(token)
+		}
+		if res == TokenStale {
+			AbandonBody(w, r)
+			w.Header().Set("Retry-After", "1")
+			apierror.Write(w, http.StatusServiceUnavailable, apierror.TypeServer, staleCode, staleMessage)
+			return
+		}
+		ok = operator || res == TokenOK
 		if guard != nil && !guard.Check(w, r, ok) {
 			return
 		}
@@ -64,7 +80,7 @@ func (s *Server) requireAdminToken(h http.Handler) http.Handler {
 			apierror.Write(w, http.StatusUnauthorized, apierror.TypeInvalidRequest, adminTokenCode, adminTokenMessage)
 			return
 		}
-		h.ServeHTTP(w, r)
+		h.ServeHTTP(w, r.WithContext(WithActor(r.Context(), actor)))
 	})
 }
 

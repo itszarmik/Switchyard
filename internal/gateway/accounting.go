@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -592,10 +594,103 @@ func (r *record) recordUsage(latency time.Duration) {
 		last := r.billed[len(r.billed)-1].d
 		ev.Deployment, ev.Provider = last.ID, last.Provider
 	}
+	if !hit && ev.Provider != "" {
+		ev.Credential = r.byok.paidBy(ev.Provider)
+	}
+	if ev.Credential == "" && !ev.OverheadCost.IsZero() {
+		ev.Credential = PaidByOperator // the semantic cache's embedding of a hit
+	}
+	var others []*usage.Event
+	if r.byok != nil {
+		others = r.splitOverhead(ev)
+	}
 	if r.model != nil {
 		ev.BaselineModel = r.model.ID
 	}
 	r.g.ledger.Record(ev)
+	for _, o := range others {
+		r.g.ledger.Record(o)
+	}
+}
+
+// splitOverhead keeps on ev the overhead its own payer (ev.Credential)
+// paid, and returns one overhead-only event for each other payer of the
+// request's overhead (P16 review B3): the semantic cache's embedding is
+// always the operator's, and each billed attempt its own key's, the
+// tenant's or the operator's. So each payer's total in a report grouped
+// by credential is what its key was billed, the total is unchanged, and
+// the extra events count no request. Only a request of a tenant with
+// byok can have more than one payer.
+//
+// A request in the shadow sample that the operator did not pay for gets
+// an operator overhead-only event even without other overhead: the
+// shadow and judge calls run on the operator's keys, and reports put
+// their cost, joined later from the shadow evaluation, on that event
+// (usage.ShadowCarrierID; P16 review B20).
+func (r *record) splitOverhead(ev *usage.Event) []*usage.Event {
+	type share struct{ overhead, hedge usage.Money }
+	by := map[string]*share{}
+	add := func(payer string, c usage.Money, hedge bool) {
+		if c.IsZero() {
+			return
+		}
+		s := by[payer]
+		if s == nil {
+			s = &share{}
+			by[payer] = s
+		}
+		s.overhead = s.overhead.Add(c)
+		if hedge {
+			s.hedge = s.hedge.Add(c)
+		}
+	}
+	add(PaidByOperator, r.cache.overhead, false)
+	for _, b := range r.billed {
+		add(r.byok.paidBy(b.d.Provider), b.cost, b.hedge)
+	}
+	main := ev.Credential
+	if main == "" {
+		main = PaidByOperator
+	}
+	if r.shadow.sampled && main != PaidByOperator && by[PaidByOperator] == nil {
+		by[PaidByOperator] = &share{}
+	}
+	ev.OverheadCost, ev.HedgeOverheadCost = usage.Money{}, usage.Money{}
+	if s := by[main]; s != nil {
+		ev.OverheadCost = s.overhead
+		if r.hedge.lane != "" {
+			ev.HedgeOverheadCost = s.hedge
+		}
+		if ev.Credential == "" {
+			ev.Credential = main
+		}
+	}
+	var out []*usage.Event
+	for _, payer := range slices.Sorted(maps.Keys(by)) {
+		if payer == main {
+			continue
+		}
+		s := by[payer]
+		o := &usage.Event{
+			ID: ev.ID + "/overhead/" + payer, Time: ev.Time, Tenant: ev.Tenant, KeyID: ev.KeyID, Endpoint: ev.Endpoint,
+			RequestedModel: ev.RequestedModel, Alias: ev.Alias, CostKnown: true, OverheadCost: s.overhead,
+			Tags: ev.Tags, ConfigVersion: ev.ConfigVersion, Profile: ev.Profile, RoutingMode: ev.RoutingMode,
+			Credential: payer, OverheadOnly: true,
+			// The request's own, so that it groups with it on these.
+			Status: ev.Status, CacheStatus: ev.CacheStatus, Category: ev.Category,
+		}
+		if r.hedge.lane != "" {
+			o.HedgeOverheadCost = s.hedge
+		}
+		for _, b := range r.billed {
+			if r.byok.paidBy(b.d.Provider) == payer {
+				o.Deployment, o.Provider = b.d.ID, b.d.Provider
+				break
+			}
+		}
+		out = append(out, o)
+	}
+	return out
 }
 
 // baselineCost prices t at the request's baseline model's cheapest priced

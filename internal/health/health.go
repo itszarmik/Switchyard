@@ -90,8 +90,9 @@ type Config struct {
 // methods are called with internal locks held and must not call back into
 // the Tracker.
 type Observer interface {
-	// Transition is called when a deployment's breaker changes state.
-	Transition(deployment string, to State)
+	// Transition is called when one of a deployment's circuits, its
+	// breaker or the operator key's (scope), changes state.
+	Transition(deployment string, scope Scope, to State)
 	// Cooldown is called when a deployment starts a rate-limit cooldown.
 	Cooldown(deployment string)
 	// Saturated is called when a request is turned away from a provider
@@ -143,10 +144,10 @@ func New(opts Options) *Tracker {
 
 type nopObserver struct{}
 
-func (nopObserver) Transition(string, State) {}
-func (nopObserver) Cooldown(string)          {}
-func (nopObserver) Saturated(string)         {}
-func (nopObserver) BudgetExhausted(string)   {}
+func (nopObserver) Transition(string, Scope, State) {}
+func (nopObserver) Cooldown(string)                 {}
+func (nopObserver) Saturated(string)                {}
+func (nopObserver) BudgetExhausted(string)          {}
 
 // LatencyHint seeds a deployment's latency estimates until it has enough
 // measurements. Zero values mean unknown.
@@ -178,7 +179,9 @@ func (t *Tracker) newDeployment(id, provider string) *Deployment {
 		budget: newWindow(BudgetWindow),
 		hedges: newWindow(BudgetWindow),
 	}
-	d.healthy.Store(true)
+	d.breaker.closed.Store(true)
+	d.opKey.scope = ScopeOperatorKey
+	d.opKey.closed.Store(true)
 	return d
 }
 
@@ -335,81 +338,191 @@ func (p *Provider) Acquire() bool {
 // Release returns a slot taken by Acquire.
 func (p *Provider) Release() { p.inFlight.Add(-1) }
 
-// Deployment is the health state of one deployment on this replica.
-type Deployment struct {
-	id string
-	t  *Tracker
+// Scope says which of a deployment's two circuits a transition is of.
+type Scope int
 
-	// healthy is set while the breaker is closed; cooldownNanos mirrors
-	// cooldown. They let Skip answer the common case without the lock.
-	healthy       atomic.Bool
-	cooldownNanos atomic.Int64
+// The circuits of a deployment.
+const (
+	// ScopeDeployment is the deployment's breaker. Failures of the
+	// deployment itself (5xx, timeouts, connection failures) move it,
+	// whichever key the attempt used, and it keeps every key out.
+	ScopeDeployment Scope = iota
+	// ScopeOperatorKey is the circuit of the operator's key on the
+	// deployment. Only the operator key's refusals (401, 402, 403) open
+	// it, and it keeps only attempts with the operator's key out: a
+	// tenant's own key (bring your own key) ignores it.
+	ScopeOperatorKey
+)
 
-	mu          sync.Mutex
-	provider    string
-	hint        LatencyHint
+// String returns deployment or operator_key, the scope label of the
+// circuit metrics.
+func (s Scope) String() string {
+	if s == ScopeOperatorKey {
+		return "operator_key"
+	}
+	return "deployment"
+}
+
+// circuit is a circuit breaker's state: closed, open for OpenFor after
+// ConsecutiveFailures failures in a row, then half-open, admitting
+// HalfOpenProbes probes, until a probe succeeds (closed) or fails (open
+// again). The deployment's breaker adds a failure-ratio trigger over its
+// window; the operator key's circuit has only the run of refusals. Its
+// fields are guarded by the deployment's mu, except closed.
+type circuit struct {
+	scope       Scope
 	state       State
 	consecutive int
 	openUntil   time.Time
 	probes      int
 	// episode counts the half-open episodes, so that a probe admitted in
-	// an earlier one cannot move the breaker or free a probe slot of the
+	// an earlier one cannot move the circuit or free a probe slot of the
 	// current one.
-	episode   uint64
-	window    window // breaker: requests and failures
-	cooldown  time.Time
-	budget    window // retry budget: requests and retries
-	hedges    window // hedge budget: hedges started from the deployment
-	ttft, tps ewma
+	episode uint64
+	// closed mirrors state == StateClosed, for the lock-free Skip.
+	closed atomic.Bool
+}
+
+// advance moves an open circuit whose time is up to half-open.
+func (c *circuit) advance(d *Deployment, now time.Time) {
+	if c.state == StateOpen && !now.Before(c.openUntil) {
+		c.setState(d, StateHalfOpen)
+	}
+}
+
+// setState changes the circuit's state and tells the Observer.
+func (c *circuit) setState(d *Deployment, s State) {
+	if c.state == s {
+		return
+	}
+	c.state = s
+	c.probes = 0
+	if s == StateHalfOpen {
+		c.episode++
+	}
+	c.closed.Store(s == StateClosed)
+	d.t.obs.Transition(d.id, c.scope, s)
+}
+
+// open opens the circuit for OpenFor.
+func (c *circuit) open(d *Deployment, now time.Time, cfg Config) {
+	c.openUntil = now.Add(cfg.OpenFor)
+	c.consecutive = 0
+	c.setState(d, StateOpen)
+}
+
+// full reports whether a half-open circuit has its probes in flight.
+func (c *circuit) full(cfg Config) bool {
+	return c.state == StateHalfOpen && c.probes >= cfg.HalfOpenProbes
+}
+
+// admit takes a probe slot of a half-open circuit: it returns whether the
+// attempt is a probe, and of which episode.
+func (c *circuit) admit() (bool, uint64) {
+	if c.state != StateHalfOpen {
+		return false, 0
+	}
+	c.probes++
+	return true, c.episode
+}
+
+// isProbe reports whether an attempt admitted as a probe of episode is a
+// probe of the circuit's current half-open episode.
+func (c *circuit) isProbe(probe bool, episode uint64) bool {
+	return probe && c.state == StateHalfOpen && episode == c.episode
+}
+
+// release frees the probe slot of a current probe that ended without
+// moving the circuit.
+func (c *circuit) release(probe bool) {
+	if probe && c.probes > 0 {
+		c.probes--
+	}
+}
+
+// snapshot returns the circuit's state for /admin/v1/providers.
+func (c *circuit) snapshot() BreakerSnapshot {
+	s := BreakerSnapshot{State: c.state.String(), ConsecutiveFailures: c.consecutive, ProbesInFlight: c.probes}
+	if c.state == StateOpen {
+		t := c.openUntil
+		s.NextTransition = &t
+	}
+	return s
+}
+
+// Deployment is the health state of one deployment on this replica.
+type Deployment struct {
+	id string
+	t  *Tracker
+
+	// cooldownNanos mirrors cooldown, for the lock-free Skip.
+	cooldownNanos atomic.Int64
+
+	mu       sync.Mutex
+	provider string
+	hint     LatencyHint
+	// breaker is the deployment's circuit breaker.
+	breaker circuit
+	window  window // breaker: requests and failures
+	// opKey is the operator key's circuit (P16 review B2, B23): a refused
+	// key is the key's problem, not the deployment's, so refusals do not
+	// count toward the breaker; ConsecutiveFailures of them in a row open
+	// this circuit instead, which keeps the operator's key out, and a
+	// tenant's own key ignores it, as it ignores the rate-limit cooldown,
+	// which only the operator key's 429s start.
+	opKey    circuit
+	cooldown time.Time
+	budget   window // retry budget: requests and retries
+	hedges   window // hedge budget: hedges started from the deployment
+	ttft     ewma
+	tps      ewma
 	// streamTTFT and responseTTFT keep the recent times to first token of
 	// streams and of non-streaming answers, for their p95 (the hedge
 	// delay).
 	streamTTFT, responseTTFT sketch
 }
 
-// advance moves an open breaker whose time is up to half-open. The caller
+// advance moves open circuits whose time is up to half-open. The caller
 // holds d.mu.
 func (d *Deployment) advance(now time.Time) {
-	if d.state == StateOpen && !now.Before(d.openUntil) {
-		d.setState(StateHalfOpen)
-	}
-}
-
-// setState changes the breaker state. The caller holds d.mu.
-func (d *Deployment) setState(s State) {
-	if d.state == s {
-		return
-	}
-	d.state = s
-	d.probes = 0
-	if s == StateHalfOpen {
-		d.episode++
-	}
-	d.healthy.Store(s == StateClosed)
-	d.t.obs.Transition(d.id, s)
+	d.breaker.advance(d, now)
+	d.opKey.advance(d, now)
 }
 
 // Skip reports why a new request should not be planned on the deployment
 // ("circuit open", "rate-limit cooldown 4s", ...), or "" if it may be.
-// It reserves nothing; Admit does.
-func (d *Deployment) Skip() string {
+// It reserves nothing; Admit does. It is SkipFor(false): an attempt with
+// the operator's key.
+func (d *Deployment) Skip() string { return d.SkipFor(false) }
+
+// SkipFor is Skip for an attempt with the operator's key (tenantKey
+// false), which the operator key's circuit and rate-limit cooldown keep
+// out, or with a tenant's own key (bring your own key), which only the
+// breaker keeps out: key-scoped outcomes belong to the key that got them.
+func (d *Deployment) SkipFor(tenantKey bool) string {
 	now := d.t.now()
-	if d.healthy.Load() && now.UnixNano() >= d.cooldownNanos.Load() {
+	if d.breaker.closed.Load() && (tenantKey || d.opKey.closed.Load() && now.UnixNano() >= d.cooldownNanos.Load()) {
 		return ""
 	}
 	cfg := d.t.config()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
-	return d.skipLocked(now, cfg, false)
+	return d.skipLocked(now, cfg, false, tenantKey)
 }
 
-func (d *Deployment) skipLocked(now time.Time, cfg Config, retry bool) string {
+func (d *Deployment) skipLocked(now time.Time, cfg Config, retry, tenantKey bool) string {
 	switch {
-	case d.state == StateOpen:
+	case d.breaker.state == StateOpen:
 		return "circuit open"
-	case d.state == StateHalfOpen && d.probes >= cfg.HalfOpenProbes:
+	case d.breaker.full(cfg):
 		return "circuit half-open, probes in flight"
+	case tenantKey:
+		return ""
+	case d.opKey.state == StateOpen:
+		return "operator key rejected " + roundUp(d.opKey.openUntil.Sub(now))
+	case d.opKey.full(cfg):
+		return "operator key rejected, probes in flight"
 	case !retry && now.Before(d.cooldown):
 		return "rate-limit cooldown " + roundUp(d.cooldown.Sub(now))
 	}
@@ -426,13 +539,18 @@ func roundUp(d time.Duration) string {
 }
 
 // Admission is an attempt that Admit let through, to be ended with Done.
-// The zero value is an ordinary attempt, not a probe.
+// The zero value is an ordinary attempt with the operator's key, not a
+// probe.
 type Admission struct {
 	probe   bool
-	episode uint64 // the half-open episode of a probe
+	episode uint64 // the breaker's half-open episode of a probe
+	// keyProbe and keyEpisode are the same for the operator key's circuit.
+	keyProbe   bool
+	keyEpisode uint64
+	tenantKey  bool
 }
 
-// Probe reports whether the attempt is a half-open probe.
+// Probe reports whether the attempt is a half-open probe of the breaker.
 func (a Admission) Probe() bool { return a.probe }
 
 // Admit reserves an attempt on the deployment: it returns the admission,
@@ -440,23 +558,30 @@ func (a Admission) Probe() bool { return a.probe }
 // the rate-limit cooldown, whose Retry-After it has waited out. A
 // request's first attempt (not a retry) counts the request for the retry
 // budget. Every admitted attempt must be ended with Done.
-func (d *Deployment) Admit(retry bool) (Admission, string) {
+func (d *Deployment) Admit(retry bool) (Admission, string) { return d.AdmitFor(retry, false) }
+
+// AdmitFor is Admit for an attempt with the operator's key (tenantKey
+// false) or a tenant's own key, which ignores the operator key's circuit
+// and cooldown (see SkipFor). An attempt with the operator's key while
+// its circuit is half-open is one of that circuit's probes.
+func (d *Deployment) AdmitFor(retry, tenantKey bool) (Admission, string) {
 	now := d.t.now()
 	cfg := d.t.config()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
-	if r := d.skipLocked(now, cfg, retry); r != "" {
+	if r := d.skipLocked(now, cfg, retry, tenantKey); r != "" {
 		return Admission{}, r
 	}
 	if !retry {
 		d.budget.add(now, 1, 0)
 	}
-	if d.state == StateHalfOpen {
-		d.probes++
-		return Admission{probe: true, episode: d.episode}, ""
+	a := Admission{tenantKey: tenantKey}
+	a.probe, a.episode = d.breaker.admit()
+	if !tenantKey {
+		a.keyProbe, a.keyEpisode = d.opKey.admit()
 	}
-	return Admission{}, ""
+	return a, ""
 }
 
 // Result is the outcome of an attempt.
@@ -471,6 +596,12 @@ type Result struct {
 	TTFT         time.Duration
 	TokensPerSec float64
 	Stream       bool
+	// TenantKey is set for an attempt made with a tenant's own key (bring
+	// your own key): its success says nothing of the operator's key, and
+	// its key-scoped failures (auth, rate limits), which the gateway
+	// records against the tenant's credential, are not the deployment's.
+	// An attempt admitted with AdmitFor(_, true) is one already.
+	TenantKey bool
 }
 
 // Done records the result of an admitted attempt. It is called once per
@@ -480,30 +611,38 @@ type Result struct {
 // only probes of the current half-open episode move a half-open breaker:
 // a success closes it, a failure opens it again. A probe admitted before
 // the breaker last re-opened is an ordinary attempt. A rate-limited
-// failure starts a cooldown of min(Retry-After, or CooldownDefault without
-// one, CooldownMax). A success adds its latency measurements.
+// failure of the operator's key starts a cooldown of min(Retry-After, or
+// CooldownDefault without one, CooldownMax). A refusal of the operator's
+// key counts toward the operator key's circuit, which moves the same way
+// (see operatorKey). A success adds its latency measurements.
 func (d *Deployment) Done(a Admission, r Result) {
 	now := d.t.now()
 	cfg := d.t.config()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
-	halfOpenProbe := a.probe && d.state == StateHalfOpen && a.episode == d.episode
+	tenantKey := a.tenantKey || r.TenantKey
+	d.operatorKey(now, cfg, r.Kind, tenantKey, d.opKey.isProbe(a.keyProbe, a.keyEpisode))
+	halfOpenProbe := d.breaker.isProbe(a.probe, a.episode)
 	kind := r.Kind
 	switch {
 	case kind == "":
 		d.recordLatency(r.TTFT, r.TokensPerSec, r.Stream)
 		d.window.add(now, 1, 0)
-		d.consecutive = 0
+		d.breaker.consecutive = 0
 		if halfOpenProbe {
 			d.window.reset()
-			d.setState(StateClosed)
+			d.breaker.setState(d, StateClosed)
 			return
 		}
+	case kind == providers.KindAuth:
+		// The key's, not the deployment's (see operatorKey).
+	case kind == providers.KindRateLimited && tenantKey:
+		// The tenant's own key's limit: not the deployment's.
 	case kind.CountsTowardBreaker():
 		d.window.add(now, 1, 1)
-		d.consecutive++
-		if halfOpenProbe || (d.state == StateClosed && d.tripped(now, cfg)) {
+		d.breaker.consecutive++
+		if halfOpenProbe || (d.breaker.state == StateClosed && d.tripped(now, cfg)) {
 			d.open(now, cfg)
 			return
 		}
@@ -519,15 +658,44 @@ func (d *Deployment) Done(a Admission, r Result) {
 		}
 		d.t.obs.Cooldown(d.id)
 	}
-	if halfOpenProbe && d.probes > 0 {
-		d.probes--
+	d.breaker.release(halfOpenProbe)
+}
+
+// operatorKey records an attempt's outcome kind in the operator key's
+// circuit (P16 review B23): nothing for an attempt with a tenant's key.
+// While the circuit is closed, a refusal adds to the run of refusals,
+// which opens it at ConsecutiveFailures, and a success ends the run. Once
+// it is open, only a probe of the current half-open episode moves it: a
+// success closes it, a refusal opens it again. So an attempt admitted
+// before the key was refused, which ends afterwards, cannot close it
+// (B22). Any other outcome of a probe frees its slot. The caller holds
+// d.mu.
+func (d *Deployment) operatorKey(now time.Time, cfg Config, kind providers.Kind, tenantKey, probe bool) {
+	c := &d.opKey
+	switch {
+	case tenantKey:
+	case kind == "" && probe:
+		c.setState(d, StateClosed)
+		return
+	case kind == "" && c.state == StateClosed:
+		c.consecutive = 0
+	case kind == providers.KindAuth && probe:
+		c.open(d, now, cfg)
+		return
+	case kind == providers.KindAuth && c.state == StateClosed:
+		c.consecutive++
+		if c.consecutive >= max(cfg.ConsecutiveFailures, 1) {
+			c.open(d, now, cfg)
+			return
+		}
 	}
+	c.release(probe)
 }
 
 // tripped reports whether the closed breaker's counts call for opening it.
 // The caller holds d.mu.
 func (d *Deployment) tripped(now time.Time, cfg Config) bool {
-	if d.consecutive >= cfg.ConsecutiveFailures {
+	if d.breaker.consecutive >= cfg.ConsecutiveFailures {
 		return true
 	}
 	reqs, fails := d.window.sum(now)
@@ -536,10 +704,8 @@ func (d *Deployment) tripped(now time.Time, cfg Config) bool {
 
 // open opens the breaker for OpenFor. The caller holds d.mu.
 func (d *Deployment) open(now time.Time, cfg Config) {
-	d.openUntil = now.Add(cfg.OpenFor)
-	d.consecutive = 0
 	d.window.reset()
-	d.setState(StateOpen)
+	d.breaker.open(d, now, cfg)
 }
 
 // State returns the breaker state.
@@ -548,7 +714,16 @@ func (d *Deployment) State() State {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
-	return d.state
+	return d.breaker.state
+}
+
+// OperatorKeyState returns the state of the operator key's circuit.
+func (d *Deployment) OperatorKeyState() State {
+	now := d.t.now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.advance(now)
+	return d.opKey.state
 }
 
 // startRequest counts a request for the retry budget, as Admit does for
@@ -606,40 +781,49 @@ func budgetAllowed(cfg Config, reqs float64) float64 {
 // later with Finish, once it is known.
 func (d *Deployment) Commit(a Admission, ttft time.Duration, stream bool) {
 	now := d.t.now()
+	cfg := d.t.config()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
 	d.recordLatency(ttft, 0, stream)
-	if a.probe && d.state == StateHalfOpen && a.episode == d.episode {
-		d.consecutive = 0
+	// The upstream accepted the key: a success for the operator key's
+	// circuit (P16 review B26), whatever the stream does next.
+	d.operatorKey(now, cfg, "", a.tenantKey, d.opKey.isProbe(a.keyProbe, a.keyEpisode))
+	if d.breaker.isProbe(a.probe, a.episode) {
+		d.breaker.consecutive = 0
 		d.window.reset()
-		d.setState(StateClosed)
+		d.breaker.setState(d, StateClosed)
 	}
 }
 
 // Finish records the outcome of an attempt that Commit ended. A success
-// counts a request in the breaker window, resets the run of consecutive
-// failures and adds its speed (r.TokensPerSec; its TTFT was recorded by
-// Commit). A failure of a kind that counts toward the breaker (an upstream
-// that stalled, dropped the connection or sent an error mid-stream) is an
-// ordinary failure for it: a closed breaker that crosses its thresholds
-// opens. Any other kind (the client going away, the request's own total
-// timeout, which the caller reports as neutral) records nothing.
+// counts a request in the breaker window, resets the runs of consecutive
+// failures (the breaker's, and the operator key's refusals for an attempt
+// with the operator's key) and adds its speed (r.TokensPerSec; its TTFT
+// was recorded by Commit). A failure of a kind that counts toward the
+// breaker (an upstream that stalled, dropped the connection or sent an
+// error mid-stream) is an ordinary failure for it: a closed breaker that
+// crosses its thresholds opens. A refusal of the operator's key counts
+// toward its circuit. Any other kind (the client going away, the
+// request's own total timeout, which the caller reports as neutral)
+// records nothing.
 func (d *Deployment) Finish(r Result) {
 	now := d.t.now()
 	cfg := d.t.config()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.advance(now)
+	d.operatorKey(now, cfg, r.Kind, r.TenantKey, false)
 	switch {
 	case r.Kind == "":
 		d.recordLatency(0, r.TokensPerSec, r.Stream)
 		d.window.add(now, 1, 0)
-		d.consecutive = 0
+		d.breaker.consecutive = 0
+	case r.Kind == providers.KindAuth:
 	case r.Kind.CountsTowardBreaker():
 		d.window.add(now, 1, 1)
-		d.consecutive++
-		if d.state == StateClosed && d.tripped(now, cfg) {
+		d.breaker.consecutive++
+		if d.breaker.state == StateClosed && d.tripped(now, cfg) {
 			d.open(now, cfg)
 		}
 	}
@@ -789,8 +973,14 @@ type ProviderSnapshot struct {
 type DeploymentSnapshot struct {
 	ID      string          `json:"id"`
 	Breaker BreakerSnapshot `json:"breaker"`
-	// CooldownUntil is when the rate-limit cooldown ends, or nil.
+	// CooldownUntil is when the rate-limit cooldown of the operator's key
+	// ends, or nil.
 	CooldownUntil *time.Time `json:"cooldown_until"`
+	// OperatorKey is the operator key's circuit: open after the
+	// operator's key was refused (401, 402, 403) ConsecutiveFailures
+	// times in a row, when only attempts with a tenant's own key are
+	// made; its consecutive_failures counts the refusals.
+	OperatorKey BreakerSnapshot `json:"operator_key"`
 	// Recent counts the requests and breaker failures within the breaker
 	// window.
 	Recent      RecentSnapshot  `json:"recent"`
@@ -799,7 +989,7 @@ type DeploymentSnapshot struct {
 	Latency     LatencySnapshot `json:"latency"`
 }
 
-// BreakerSnapshot is a breaker's state.
+// BreakerSnapshot is a circuit's state.
 type BreakerSnapshot struct {
 	State string `json:"state"`
 	// NextTransition is when an open breaker goes half-open, or nil.
@@ -893,11 +1083,10 @@ func (d *Deployment) snapshot(now time.Time, cfg Config) (string, DeploymentSnap
 	breqs, retries := d.budget.sum(now)
 	hedges, _ := d.hedges.sum(now)
 	s := DeploymentSnapshot{
-		ID: d.id,
-		Breaker: BreakerSnapshot{
-			State: d.state.String(), ConsecutiveFailures: d.consecutive, ProbesInFlight: d.probes,
-		},
-		Recent: RecentSnapshot{WindowSeconds: cfg.Window.Seconds(), Requests: round(reqs), Failures: round(fails)},
+		ID:          d.id,
+		Breaker:     d.breaker.snapshot(),
+		OperatorKey: d.opKey.snapshot(),
+		Recent:      RecentSnapshot{WindowSeconds: cfg.Window.Seconds(), Requests: round(reqs), Failures: round(fails)},
 		RetryBudget: BudgetSnapshot{
 			WindowSeconds: BudgetWindow.Seconds(), Requests: round(breqs), Used: round(retries),
 			Allowed: int64(budgetAllowed(cfg, breqs)),
@@ -917,10 +1106,6 @@ func (d *Deployment) snapshot(now time.Time, cfg Config) (string, DeploymentSnap
 	}
 	if d.responseTTFT.n >= minLatencySamples {
 		s.Latency.ResponseTTFTP95Ms = float64(d.responseTTFT.quantile95()) / float64(time.Millisecond)
-	}
-	if d.state == StateOpen {
-		t := d.openUntil
-		s.Breaker.NextTransition = &t
 	}
 	if now.Before(d.cooldown) {
 		t := d.cooldown

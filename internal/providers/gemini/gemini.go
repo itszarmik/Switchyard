@@ -111,14 +111,17 @@ type timeouts struct {
 
 // Adapter calls one Gemini provider. It is safe for concurrent use.
 type Adapter struct {
-	id        string
-	models    string // base_url + "/models"
-	apiKey    string
-	forward   []string
-	timeouts  timeouts
-	client    *http.Client
-	dialer    *net.Dialer // bounds connection setup by the connect timeout
-	userAgent string
+	id     string
+	models string // base_url + "/models"
+	apiKey string
+	// operatorKey is the provider's configured key on a view made for a
+	// tenant's key (withKey), or "".
+	operatorKey string
+	forward     []string
+	timeouts    timeouts
+	client      *http.Client
+	dialer      *net.Dialer // bounds connection setup by the connect timeout
+	userAgent   string
 	// now is the clock behind the created field of responses and chunks.
 	now func() time.Time
 }
@@ -211,6 +214,7 @@ func (a *Adapter) endpoint(model string, stream bool) string {
 // client limit, Google caps a non-streaming Gemini 4 Carbon call at 32,768
 // tokens, thinking included, while a stream gets the model's default.
 func (a *Adapter) Chat(ctx context.Context, req *providers.Request) (*providers.Response, error) {
+	a = a.withKey(req.APIKey)
 	body, maxOut, err := a.translate(req)
 	if err != nil {
 		return nil, err
@@ -328,6 +332,7 @@ func (a *Adapter) respond(acc *accumulator, status int, ttft time.Duration) (*pr
 // the wait for the first event, idle each gap between events, and total
 // the whole call.
 func (a *Adapter) ChatStream(ctx context.Context, req *providers.Request) (providers.Stream, error) {
+	a = a.withKey(req.APIKey)
 	body, _, err := a.translate(req)
 	if err != nil {
 		return nil, err
@@ -546,9 +551,11 @@ func (a *Adapter) safeID(rid string) string {
 	return rid
 }
 
-// containsKey reports whether b contains the provider's API key.
+// containsKey reports whether b contains the provider's API key, or, for
+// a request with a tenant's key (see withKey), either key.
 func (a *Adapter) containsKey(b []byte) bool {
-	return a.apiKey != "" && bytes.Contains(b, []byte(a.apiKey))
+	return a.apiKey != "" && bytes.Contains(b, []byte(a.apiKey)) ||
+		a.operatorKey != "" && bytes.Contains(b, []byte(a.operatorKey))
 }
 
 // unsupported is a request the adapter rejects before calling the

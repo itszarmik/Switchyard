@@ -191,7 +191,7 @@ func (g *snapshot) responsesStage(ex Exchange, rec *record, req *schema.Response
 		}
 		r, dropped := req.Without(dropFields(e.dropped)...)
 		adapter := g.adapters[d.Provider].(providers.Responder)
-		rreq := &providers.ResponsesRequest{Responses: r, UpstreamModel: d.UpstreamModel, Header: ex.Header()}
+		rreq := &providers.ResponsesRequest{Responses: r, UpstreamModel: d.UpstreamModel, Header: ex.Header(), APIKey: rec.byok.keyFor(d)}
 		// The answer is not a chat answer, so it is not offered for
 		// shadow comparison.
 		s := staged{provider: d.Provider, dropped: dropped, native: true, conv: pass}

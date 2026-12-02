@@ -90,6 +90,155 @@ type ControlPlane struct {
 	// Default 0: a replica keeps serving its last directory however old it
 	// is.
 	MaxStaleness Duration `yaml:"max_staleness"`
+	// Credentials configures the tenants' own provider keys stored in the
+	// database (bring your own key, DESIGN §16.2): the key management
+	// service whose key encrypts them, and the cache of their plaintext.
+	// Without kms.backend, the admin API refuses to store credentials (503
+	// credentials_unavailable); the configuration's tenants can still
+	// declare theirs (tenants[].credentials). Changing it needs a
+	// restart.
+	Credentials Credentials `yaml:"credentials"`
+}
+
+// Credentials configures tenant provider credentials (bring your own key,
+// DESIGN §16.2). Each credential stored in the database is sealed with
+// AES-256-GCM under a fresh data key, which the KMS's key-encryption key
+// wraps; only the ciphertext reaches Postgres, and the plaintext lives
+// only in each replica's cache.
+type Credentials struct {
+	// KMS is the key management service that wraps the data keys.
+	KMS KMS `yaml:"kms"`
+	// CacheTTL is how long a replica keeps a decrypted credential before
+	// decrypting it again. While the key management service fails, a
+	// cached credential is served for up to one more cache_ttl. Default
+	// 10m.
+	CacheTTL Duration `yaml:"cache_ttl"`
+	// RecheckInterval is how long a credential the provider rejected (401
+	// or 403) stays out of routing before one request may try it again;
+	// replacing the credential ends it at once. Default 5m.
+	RecheckInterval Duration `yaml:"recheck_interval"`
+}
+
+// KMS selects and configures the key management service of tenant
+// credentials. One backend is in force per installation; the data keys
+// it wrapped under older key ids stay readable until a rewrap (POST
+// /admin/v1/credentials/rewrap) moves them to the active key.
+type KMS struct {
+	// Backend is local, vault, aws or gcp; empty turns database
+	// credentials off.
+	Backend string `yaml:"backend"`
+	// Timeout bounds each call to the key management service, and to its
+	// token endpoint. Default 5s.
+	Timeout Duration `yaml:"timeout"`
+	// Local holds key-encryption keys in this file (or the files and
+	// variables it references): for development and small installations.
+	Local LocalKMS `yaml:"local"`
+	// Vault configures the backend of HashiCorp's Transit secrets engine.
+	Vault VaultKMS `yaml:"vault"`
+	// AWS configures the backend of Amazon's key management service,
+	// called with SigV4 signatures.
+	AWS AWSKMS `yaml:"aws"`
+	// GCP configures the backend of Google Cloud's key management service.
+	GCP GCPKMS `yaml:"gcp"`
+}
+
+// LocalKMS is the local KMS backend: AES-256-GCM key-encryption keys
+// from the configuration.
+type LocalKMS struct {
+	// Keys are the key-encryption keys, each a base64-encoded 32-byte key
+	// with an id. Keep the old ones listed after a rotation, until a
+	// rewrap has moved every credential to the active key.
+	Keys []LocalKEK `yaml:"keys"`
+	// Active is the id of the key that wraps new data keys.
+	Active string `yaml:"active"`
+}
+
+// LocalKEK is one key-encryption key of the local KMS backend.
+type LocalKEK struct {
+	// ID names the key; it is stored with every credential it wraps.
+	// Same rules as Provider.ID.
+	ID string `yaml:"id"`
+	// Key is 32 random bytes, base64-encoded (`openssl rand -base64
+	// 32`); use ${file:...} or ${VAR}, never a literal.
+	Key Secret `yaml:"key"`
+}
+
+// VaultKMS is the HashiCorp Vault Transit backend.
+type VaultKMS struct {
+	// Address is the server's base URL, such as
+	// https://vault.internal:8200.
+	Address string `yaml:"address"`
+	// Token authenticates to the server. Give it or token_file.
+	Token Secret `yaml:"token"`
+	// TokenFile is a file holding the token, read again every 30 seconds
+	// and after a refusal (an agent's sink).
+	TokenFile string `yaml:"token_file"`
+	// Namespace is the Enterprise namespace, sent as X-Vault-Namespace;
+	// empty sends none.
+	Namespace string `yaml:"namespace"`
+	// Mount is the Transit engine's mount path. Default transit.
+	Mount string `yaml:"mount"`
+	// Key is the Transit key's name.
+	Key string `yaml:"key"`
+	// InsecureHTTP allows an http:// address on a host other than
+	// loopback: the token and the data keys then cross the network in the
+	// clear. Default false; the gateway logs a warning at startup when it
+	// is set.
+	InsecureHTTP bool `yaml:"insecure_http"`
+}
+
+// AWSKMS is the AWS KMS backend. Credentials come from the environment:
+// AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN, or EKS
+// web identity (AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE).
+type AWSKMS struct {
+	// KeyID is the key's ARN, or an alias ARN or name (alias/...).
+	KeyID string `yaml:"key_id"`
+	// Region is the key's region, such as eu-west-1.
+	Region string `yaml:"region"`
+	// Endpoint overrides the service endpoint, for a VPC endpoint.
+	// Default https://kms.<region>.amazonaws.com.
+	Endpoint string `yaml:"endpoint"`
+	// STSEndpoint overrides the STS endpoint web identity uses. Default
+	// https://sts.<region>.amazonaws.com.
+	STSEndpoint string `yaml:"sts_endpoint"`
+	// PreviousKeyIDs are the ARNs (or key ids) of keys that wrapped
+	// credentials before key_id did, which they may still be decrypted
+	// with until a rewrap moves them. Not aliases: a credential records
+	// the key ARN that wrapped it, so list the keys an alias pointed to.
+	// A credential under any other key is refused (fail closed). Default
+	// none: the configured key only (with key_id an alias, any key of its
+	// account and region).
+	PreviousKeyIDs []string `yaml:"previous_key_ids"`
+	// InsecureHTTP allows http:// endpoints on hosts other than loopback.
+	// Default false; logged at startup when set.
+	InsecureHTTP bool `yaml:"insecure_http"`
+}
+
+// GCPKMS is the Google Cloud KMS backend. Access tokens come from the
+// service-account key file credentials_file when it is set, and from the
+// GCE or GKE metadata server otherwise.
+type GCPKMS struct {
+	// Key is the crypto key's resource name,
+	// projects/P/locations/L/keyRings/R/cryptoKeys/K.
+	Key string `yaml:"key"`
+	// Endpoint overrides the service endpoint. Default
+	// https://cloudkms.googleapis.com.
+	Endpoint string `yaml:"endpoint"`
+	// CredentialsFile is a service-account JSON key file.
+	CredentialsFile string `yaml:"credentials_file"`
+	// MetadataEndpoint overrides the metadata server's base URL. Default
+	// http://metadata.google.internal.
+	MetadataEndpoint string `yaml:"metadata_endpoint"`
+	// PreviousKeyIDs are the resource names of crypto keys that wrapped
+	// credentials before key did, which they may still be decrypted with
+	// until a rewrap moves them. A credential under any other key is
+	// refused (fail closed). Default none: the configured key only.
+	PreviousKeyIDs []string `yaml:"previous_key_ids"`
+	// InsecureHTTP allows an http:// endpoint (or a key file's token_uri)
+	// on a host other than loopback; the metadata server is plain http by
+	// design and is always allowed. Default false; logged at startup when
+	// set.
+	InsecureHTTP bool `yaml:"insecure_http"`
 }
 
 // Telemetry configures OpenTelemetry export.
@@ -545,7 +694,27 @@ type Tenant struct {
 	// RateLimit applies to each of the tenant's keys separately, unless the
 	// key sets its own. The zero value means no limit.
 	RateLimit RateLimit `yaml:"rate_limit"`
+	// BYOK is how the tenant's requests use its own provider keys (bring
+	// your own key, DESIGN §16.2): off (the operator's keys only),
+	// preferred (the tenant's key on a provider it has one for, the
+	// operator's elsewhere) or required (only providers the tenant has a
+	// key for; the operator's keys are never used for it). Default off.
+	// In preferred and required mode a credential that exists but cannot
+	// be decrypted makes its provider ineligible: the gateway never falls
+	// back to the operator's key.
+	BYOK string `yaml:"byok"`
+	// Credentials are the tenant's own provider API keys, by provider id,
+	// used as BYOK says. Use ${VAR} or ${file:...}. A database tenant's
+	// credentials are managed through the admin API instead.
+	Credentials map[string]Secret `yaml:"credentials"`
 }
+
+// BYOK modes of a tenant.
+const (
+	BYOKOff       = "off"
+	BYOKPreferred = "preferred"
+	BYOKRequired  = "required"
+)
 
 // RateLimit limits one API key (DESIGN §7 step 3, §17). The counters live
 // in the state Redis with storage.mode redis, so every replica shares

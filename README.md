@@ -254,6 +254,49 @@ Admin requests with a body must send `Content-Type: application/json` (else 415)
 - **Outages.** If Postgres goes away, each replica keeps serving its last directory of keys, and `switchyard_control_plane_last_sync_timestamp_seconds` shows how stale it is. Set `control_plane.max_staleness` (at least 1s and 3 × `poll_interval`) to refuse the database's keys once the last sync started longer ago than that: they get 503 `control_plane_stale` with `Retry-After`, which does not count as a failed authentication, so the config's keys keep working, from the same client address too. An expired key gets 401 but does not count against `auth_failures_per_minute` either; a revoked one does, like any unknown key.
 - Every write is audited, with ETags and `If-Match` for safe concurrent edits, and cursor pagination on the listings. [docs/admin-api.md](docs/admin-api.md) documents every endpoint.
 
+### Bring your own key
+
+A tenant can pay its providers directly: it stores its own provider API key, and its requests to that provider's deployments carry that key instead of the operator's. Everything else about the deployment (base URL, timeouts, pricing, capabilities) stays the operator's. A tenant's `byok` mode says how:
+
+| `byok` | The tenant's requests |
+|---|---|
+| `off` (default) | use the operator's keys only |
+| `preferred` | use the tenant's key on a provider it has one for, the operator's elsewhere |
+| `required` | go only to providers the tenant has a key for; the operator's keys are never used for it |
+
+A credential that exists but cannot be used (it does not decrypt, the KMS is down, the provider refused it) makes its provider ineligible for that tenant in both modes: the gateway never silently falls back to the operator's key, so you are never billed for a tenant that expected to pay.
+
+```yaml
+# Configuration tenants declare their keys as secrets, no KMS needed.
+tenants:
+  - id: acme
+    byok: preferred
+    credentials: {openai: "${ACME_OPENAI_KEY}"}
+    keys: [{id: acme-backend, hash: "sha256:…"}]
+
+# Database tenants' keys are sealed under a KMS (envelope encryption).
+control_plane:
+  enabled: true
+  credentials:
+    kms:
+      backend: vault           # local, vault, aws or gcp
+      vault: {address: https://vault.internal:8200, token_file: /vault/token, key: switchyard}
+```
+
+```sh
+# A database tenant's own key, checked against the provider first (?verify=true); only its hint is ever shown again.
+curl -s -H "$AUTH" -H "$JSON" "localhost:9090/admin/v1/tenants/acme/credentials?verify=true" \
+  -d '{"provider":"openai","api_key":"sk-…"}'
+curl -s -H "$AUTH" -H "$JSON" -X PATCH localhost:9090/admin/v1/tenants/acme -d '{"byok":"required"}'
+```
+
+- **Credential ids** are unique per tenant (API key ids stay global). `?verify=true` is limited to 5 keys a minute per tenant.
+- **Envelope encryption.** Each credential is sealed with AES-256-GCM under a fresh data key, bound to its tenant, credential id and provider, and the data key is wrapped by your KMS: `local` (keys from the config, for development and small installs), HashiCorp Vault Transit, AWS KMS (Signature V4, credentials from the environment or EKS web identity) or Google Cloud KMS (metadata server or a service-account key file). No cloud SDK is involved. Postgres holds the ciphertext, the wrapped key, the KMS key id and a four-character hint; the plaintext lives only in each replica's cache, for `control_plane.credentials.cache_ttl` (10 minutes). While the KMS is down, cached credentials keep working; uncached ones make their provider ineligible (`credential_unavailable`). `POST /admin/v1/credentials/rewrap` moves every credential to the KMS's active key after a rotation.
+- **Health per key.** Refusals (401, 402, 403) and rate limits (429) belong to the key that got them. A tenant key the provider refuses or rate-limits is taken out of that tenant's routing (a 401 for the whole key, a 403, or a 404 for a model its organization may not use, for that model only; until it is replaced, or `recheck_interval`, 5 minutes, passes, when one attempt tries it again; or until its cooldown ends), and the operator key's refusals and 429s keep the deployment out for the operator's key only: neither opens the deployment's breaker or blocks the other, which only key-independent failures (5xx, timeouts, connection errors) do. The tenant gets `tenant_credential_rejected` or `tenant_credential_rate_limited` (with its remaining cooldown as `Retry-After`), never an error blaming the gateway.
+- **Accounting.** Costs and budgets work as before (a budget measures spend, whoever pays). The ledger records who paid: `operator`, or the tenant credential as `<tenant>/<credential id>` (`<tenant>/config:<provider>` for one of the configuration). When a request's spend fell on more than one key (a tenant key's billed attempt before the operator's key served it; the operator's semantic-cache embedding), each other payer's share is a separate overhead-only row that counts no request (carrying the request's status, cache status and category), so `group_by=credential` totals are what each key was billed. Shadow and judge calls always run on the operator's keys: their cost goes to the operator, on the request's own row when the operator paid for it, else on its operator overhead-only row, which the gateway writes for every sampled request a tenant's key paid for. `POST /switchyard/v1/route/explain` shows each candidate's credential source.
+- **Tenant admin tokens.** `POST /admin/v1/tenants/{id}/admin-tokens` (operator only) returns a `sya_…` token, once, that lets the tenant manage its own keys and credentials, read its own usage and purge its own cache, and nothing else: operator routes answer 403 `forbidden_scope`, other tenants' objects 404, it can set no policy, tag or rate limit, and it does not see the operator's KMS key id. A tenant can list and revoke its own tokens; revocation and expiry apply on every replica within the sync interval. Audit lines name the actor.
+- Shadow sampling and the LLM judge use the operator's keys, so they skip `required` tenants; the semantic cache's embedder is the operator's too (turn the semantic cache off in such a tenant's policy if that matters).
+
 ## Using the gateway
 
 Switchyard speaks the OpenAI Chat Completions API, so an OpenAI SDK only needs a different base URL and API key.
@@ -444,7 +487,7 @@ routing:
   stream_keepalive: 0s          # 0s is off
 ```
 
-**Visibility.** Besides the response headers and log fields above, the admin listener's `/metrics` has `switchyard_retries_total{deployment,kind}`, `switchyard_fallbacks_total{from,to,kind}`, `switchyard_circuit_state{deployment}` (0 closed, 1 half-open, 2 open), `switchyard_circuit_transitions_total{deployment,to}`, `switchyard_rate_limit_cooldowns_total{deployment}`, `switchyard_provider_in_flight{provider}`, `switchyard_provider_saturated_total{provider}` (attempts refused because the provider reached `max_concurrency` between planning and the attempt; routing around a saturated provider, and explaining a request, count nothing) and `switchyard_retry_budget_exhausted_total{deployment}`. `switchyard_upstream_requests_total` counts every attempt, by outcome. `GET /admin/v1/providers` on the admin listener reports, for every provider, its `in_flight` count and `max_concurrency`, and for each of its deployments the breaker state and the time of its next transition, `cooldown_until`, the recent request and failure counts, the retry budget used, and the TTFT and tokens-per-second statistics (EWMAs, seeded from the catalog's `latency_hint` until there are 20 samples), with their sample counts. It holds no secrets.
+**Visibility.** Besides the response headers and log fields above, the admin listener's `/metrics` has `switchyard_retries_total{deployment,kind}`, `switchyard_fallbacks_total{from,to,kind}`, `switchyard_circuit_state{deployment,scope}` (0 closed, 1 half-open, 2 open; `scope` is `deployment` for the deployment's breaker or `operator_key` for the operator key's circuit, which the provider's refusals of the operator's key open and which tenants with their own keys ignore), `switchyard_circuit_transitions_total{deployment,scope,to}`, `switchyard_rate_limit_cooldowns_total{deployment}`, `switchyard_provider_in_flight{provider}`, `switchyard_provider_saturated_total{provider}` (attempts refused because the provider reached `max_concurrency` between planning and the attempt; routing around a saturated provider, and explaining a request, count nothing) and `switchyard_retry_budget_exhausted_total{deployment}`. `switchyard_upstream_requests_total` counts every attempt, by outcome and `credential` (`operator`, or `tenant` for a tenant's own key). `GET /admin/v1/providers` on the admin listener reports, for every provider, its `in_flight` count and `max_concurrency`, and for each of its deployments the breaker state and the time of its next transition, `cooldown_until`, the recent request and failure counts, the retry budget used, and the TTFT and tokens-per-second statistics (EWMAs, seeded from the catalog's `latency_hint` until there are 20 samples), with their sample counts. It holds no secrets.
 
 ```sh
 curl -s localhost:9090/admin/v1/providers | jq '.providers[].deployments[] | {id, breaker: .breaker.state, cooldown_until}'
@@ -1092,7 +1135,7 @@ telemetry:
 
 ## Admin API and TLS
 
-**Admin token.** With `server.admin_token` set, every `/admin/v1/*` route requires `Authorization: Bearer <token>`, compared in constant time; anything else gets `401` with code `invalid_admin_token`. The token must be at least 32 characters, with no whitespace or control characters (validation rejects anything else, at startup and on reload; `openssl rand -base64 32` or `switchyard keys generate` make one). Failed admin tokens count against the client address's `rate_limits.auth_failures_per_minute`, shared with failed API keys: past it, every admin request from that address gets `429` whatever token it sends, and no line is logged for it. `/metrics`, `/healthz` and `/readyz` on the admin listener stay open for Prometheus and probes. The token is required when `server.admin_listen` is not a loopback address (an empty host and `0.0.0.0` are not loopback), and a reload cannot remove it while the listener is exposed. It is reloadable, so rotate it with a `${file:…}` reference and a reload. The admin listener is plain HTTP: keep it on loopback or a private network, never public. Every admin endpoint is documented in [docs/admin-api.md](docs/admin-api.md).
+**Admin token.** With `server.admin_token` set, every `/admin/v1/*` route requires `Authorization: Bearer <token>`, compared in constant time (or a tenant's `sya_…` admin token, on the routes it may use: see [Bring your own key](#bring-your-own-key)); anything else gets `401` with code `invalid_admin_token`. The token must be at least 32 characters, with no whitespace or control characters (validation rejects anything else, at startup and on reload; `openssl rand -base64 32` or `switchyard keys generate` make one). Failed admin tokens count against the client address's `rate_limits.auth_failures_per_minute`, shared with failed API keys: past it, every admin request from that address gets `429` whatever token it sends, and no line is logged for it. `/metrics`, `/healthz` and `/readyz` on the admin listener stay open for Prometheus and probes. The token is required when `server.admin_listen` is not a loopback address (an empty host and `0.0.0.0` are not loopback), and a reload cannot remove it while the listener is exposed. It is reloadable, so rotate it with a `${file:…}` reference and a reload. The admin listener is plain HTTP: keep it on loopback or a private network, never public. Every admin endpoint is documented in [docs/admin-api.md](docs/admin-api.md).
 
 **Browsers.** A web page can send requests to a loopback address, so every `/admin/v1/*` request that carries an `Origin` header, or a `Sec-Fetch-Site` other than `none` or `same-origin`, gets `403 cross_site_request`, and one with a non-empty body that is not `Content-Type: application/json` gets `415 unsupported_media_type` (that type forces a browser into a CORS preflight, which the admin listener never grants). On a loopback admin listener, a `Host` other than `localhost`, `127.0.0.1` or `[::1]` gets `403 invalid_host` (DNS rebinding): reach it from elsewhere through a port-forward to localhost. These checks run before the admin token's and are audited. curl, scripts and the CLI pass them: add `-H 'Content-Type: application/json'` to requests with a body.
 

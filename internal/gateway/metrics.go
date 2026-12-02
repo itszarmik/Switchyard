@@ -53,6 +53,10 @@ type metrics struct {
 	routeDowngrades  *prometheus.CounterVec
 	projectedSavings prometheus.Gauge
 
+	// Bring your own key (DESIGN §16.2).
+	credentialIneligible *prometheus.CounterVec
+	credentialOutcomes   *prometheus.CounterVec
+
 	// Response caches (DESIGN §11, §15.2).
 	savingsCache    prometheus.Gauge
 	cacheLookups    *prometheus.CounterVec
@@ -104,8 +108,8 @@ func newMetrics(reg prometheus.Registerer) (*metrics, error) {
 		}, []string{"endpoint"}),
 		upstreamRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "switchyard_upstream_requests_total",
-			Help: "Upstream attempts, by provider, catalog model and outcome (ok, transport, timeout, server_error, rate_limited, auth, not_found, context_length, content_filter, client_error, canceled).",
-		}, []string{"provider", "model", "outcome"}),
+			Help: "Upstream attempts, by provider, catalog model, outcome (ok, transport, timeout, server_error, rate_limited, auth, not_found, context_length, content_filter, client_error, canceled) and credential (operator: the operator's key; tenant: a tenant's own key).",
+		}, []string{"provider", "model", "outcome", "credential"}),
 		upstreamTTFT: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "switchyard_upstream_ttft_seconds",
 			Help:    "Time from sending an upstream request to its first token: the first event of a stream, or the response headers otherwise.",
@@ -127,8 +131,8 @@ func newMetrics(reg prometheus.Registerer) (*metrics, error) {
 	}, []string{"from", "to", "kind"})
 	m.transitions = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "switchyard_circuit_transitions_total",
-		Help: "Circuit breaker state changes, by deployment and new state (closed, half_open, open).",
-	}, []string{"deployment", "to"})
+		Help: "Circuit breaker state changes, by deployment, scope (deployment: the deployment's breaker; operator_key: the operator key's circuit on it, opened by the key's refusals) and new state (closed, half_open, open).",
+	}, []string{"deployment", "scope", "to"})
 	m.cooldowns = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "switchyard_rate_limit_cooldowns_total",
 		Help: "Rate-limit cooldowns started after an upstream 429, by deployment.",
@@ -247,7 +251,16 @@ func newMetrics(reg prometheus.Registerer) (*metrics, error) {
 		Name: "switchyard_routing_projected_savings_usd_total",
 		Help: "Cumulative projected routing savings in USD of observe-mode requests: the baseline cost minus the cost of the same tokens on the deployment the router would have chosen. Projected, not realized; it can decrease.",
 	})
+	m.credentialIneligible = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "switchyard_credential_ineligible_total",
+		Help: "Providers left out of a request's routing because of its tenant's own credential (bring your own key), by reason: credential_unavailable (it could not be decrypted), credential_rejected (the provider refused it), credential_rate_limited (in its cooldown) or byok_required (the tenant has none for the provider and requires its own).",
+	}, []string{"provider", "reason"})
+	m.credentialOutcomes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "switchyard_credential_attempts_total",
+		Help: "Upstream attempts whose provider refused (auth) or rate-limited (rate_limited) the key they were made with, or, for a tenant's own key, answered 404 (not_found: a model its organization may not use), by provider and credential (operator: the operator's key, whose outcomes keep the deployment out for the operator's key only; tenant: a tenant's own key, whose outcomes go to that credential's health).",
+	}, []string{"provider", "credential", "outcome"})
 	collectors := []prometheus.Collector{
+		m.credentialIneligible, m.credentialOutcomes,
 		m.requests, m.requestDuration, m.overhead, m.upstreamRequests, m.upstreamTTFT, m.upstreamDuration,
 		m.retries, m.fallbacks, m.transitions, m.cooldowns, m.saturated, m.budgetExhausted,
 		m.cost, m.tokens, m.savings, m.budgetRejections, m.budgetFallbackSkips, m.budgetStoreErrors, m.budgetNotices,
@@ -301,8 +314,8 @@ func (m *metrics) unregister(reg prometheus.Registerer) {
 }
 
 // Transition implements health.Observer.
-func (m *metrics) Transition(deployment string, to health.State) {
-	m.transitions.WithLabelValues(deployment, to.String()).Inc()
+func (m *metrics) Transition(deployment string, scope health.Scope, to health.State) {
+	m.transitions.WithLabelValues(deployment, scope.String(), to.String()).Inc()
 }
 
 // Cooldown implements health.Observer.
@@ -318,7 +331,7 @@ func (m *metrics) BudgetExhausted(deployment string) {
 
 var (
 	circuitStateDesc = prometheus.NewDesc("switchyard_circuit_state",
-		"Circuit breaker state by deployment: 0 closed, 1 half-open, 2 open.", []string{"deployment"}, nil)
+		"Circuit breaker state by deployment and scope (deployment: the deployment's breaker; operator_key: the operator key's circuit on it): 0 closed, 1 half-open, 2 open.", []string{"deployment", "scope"}, nil)
 	inFlightDesc = prometheus.NewDesc("switchyard_provider_in_flight",
 		"Upstream requests in flight, by provider.", []string{"provider"}, nil)
 )
@@ -339,7 +352,8 @@ func (c healthCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, p := range c.t.Snapshot().Providers {
 		ch <- prometheus.MustNewConstMetric(inFlightDesc, prometheus.GaugeValue, float64(p.InFlight), p.ID)
 		for _, d := range p.Deployments {
-			ch <- prometheus.MustNewConstMetric(circuitStateDesc, prometheus.GaugeValue, float64(stateValue(d.Breaker.State)), d.ID)
+			ch <- prometheus.MustNewConstMetric(circuitStateDesc, prometheus.GaugeValue, float64(stateValue(d.Breaker.State)), d.ID, health.ScopeDeployment.String())
+			ch <- prometheus.MustNewConstMetric(circuitStateDesc, prometheus.GaugeValue, float64(stateValue(d.OperatorKey.State)), d.ID, health.ScopeOperatorKey.String())
 		}
 	}
 }

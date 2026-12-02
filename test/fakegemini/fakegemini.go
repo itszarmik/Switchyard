@@ -136,6 +136,9 @@ type Options struct {
 	// Models lists the models the fake knows; any other gets a 404
 	// NOT_FOUND. When empty, every model is accepted.
 	Models []string
+	// ExtraKeys are more keys accepted besides APIKey, such as tenants'
+	// own keys (bring your own key).
+	ExtraKeys []string
 	// APIKey, when set, must be presented in x-goog-api-key; any other
 	// value gets Google's 400 with ErrorInfo reason API_KEY_INVALID.
 	APIKey string
@@ -393,8 +396,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// Not an error the real API gives: the gateway must never put the
 		// key in a URL.
 		out.error(http.StatusBadRequest, "fakegemini: the API key was sent in the URL")
-	case s.opts.APIKey != "" && r.Header.Get("X-Goog-Api-Key") != s.opts.APIKey:
+	case s.opts.APIKey != "" && r.Header.Get("X-Goog-Api-Key") != s.opts.APIKey && !slices.Contains(s.opts.ExtraKeys, r.Header.Get("X-Goog-Api-Key")):
 		out.error(http.StatusBadRequest, "API key not valid. Please pass a valid API key.", errorInfo("API_KEY_INVALID"))
+	case r.Method == http.MethodGet && r.URL.Path == APIPrefix+"/models":
+		out.json(http.StatusOK, []byte(`{"models":[]}`))
 	case r.Method != http.MethodPost || !routed || (method != "generateContent" && method != "streamGenerateContent"):
 		out.error(http.StatusNotFound, fmt.Sprintf("Not Found: %s %s", r.Method, r.URL.Path))
 	case method == "streamGenerateContent" && query.Get("alt") != "sse":
@@ -595,6 +600,13 @@ func (o *responder) scripted(status int, body []byte) {
 	if body == nil {
 		body = StatusBody(status)
 	}
+	o.w.Header().Set("Content-Type", "application/json")
+	o.writeHeader(status)
+	o.write(body)
+}
+
+// json sends a JSON body with status.
+func (o *responder) json(status int, body []byte) {
 	o.w.Header().Set("Content-Type", "application/json")
 	o.writeHeader(status)
 	o.write(body)

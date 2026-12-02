@@ -82,6 +82,7 @@ import (
 	"switchyard/internal/cache/semantic"
 	"switchyard/internal/catalog"
 	"switchyard/internal/config"
+	"switchyard/internal/controlplane"
 	"switchyard/internal/eval"
 	"switchyard/internal/gateway"
 	"switchyard/internal/judge"
@@ -380,12 +381,18 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 	// The directory every request authenticates against: the
 	// configuration's tenants and, with the control plane on, the
 	// database's, fully loaded before the server starts.
+	kms, creds, err := newCredentials(cfg, registry, logger)
+	if err != nil {
+		_ = a.closeStorage(context.Background())
+		return nil, err
+	}
 	dir, err := newDirectory(cfg, registry, logger, clk.now)
 	if err != nil {
 		_ = a.closeStorage(context.Background())
 		return nil, err
 	}
 	a.dir = dir
+	dir.useCredentials(creds)
 	if err := dir.start(st.cp, cfg); err != nil {
 		_ = a.closeStorage(context.Background())
 		return nil, err
@@ -421,6 +428,7 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 		Cache: st.cache, PromptCache: promptCacheStorage(cfg, rdb), Streams: enf,
 		PropagateTrace: cfg.Telemetry.Tracing.Enabled && cfg.Telemetry.Tracing.PropagateUpstream,
 		Directory:      dir.holder.Load,
+		Credentials:    creds, CredentialRecheck: cfg.ControlPlane.Credentials.RecheckInterval.Std(),
 	})
 	if err != nil {
 		_ = a.closeStorage(context.Background())
@@ -467,10 +475,15 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 	// The admin API shares the guard: failed admin tokens count against
 	// the client address as failed keys do.
 	srv.SetAdminGuard(af)
+	// Tenant admin tokens (DESIGN §17.2) authenticate against the
+	// directory in force; each route says whether it takes them.
+	srv.SetTenantTokens(dir.tenantTokens)
 	srv.HandleAdmin("GET /admin/v1/providers", gw.ProvidersHandler())
-	srv.HandleAdmin("GET /admin/v1/usage", usageapi.AdminHandler(led, usageOpts))
-	srv.HandleAdmin("POST /admin/v1/cache/purge", gw.CachePurgeHandler())
-	dir.adminRoutes(srv, st.cp)
+	srv.HandleAdminTenant("GET /admin/v1/usage", usageapi.AdminHandler(led, usageOpts))
+	srv.HandleAdminTenant("POST /admin/v1/cache/purge", gw.CachePurgeHandler())
+	dir.adminRoutes(srv, st.cp, controlplane.AdminOptions{
+		KMS: kms, Verify: gw.VerifyCredential, CredentialHealth: gw.CredentialStatus, Forget: creds.Forget,
+	})
 	total, lastSuccess, err := newReloadMetrics(registry)
 	if err != nil {
 		_ = a.closeStorage(context.Background())

@@ -21,6 +21,9 @@ type Tenant struct {
 	RateLimit config.RateLimit
 	// Budgets cap the tenant's spend, as a config tenant's do.
 	Budgets []config.Budget
+	// BYOK is the tenant's bring-your-own-key mode (config.Tenant.BYOK):
+	// "" or off, preferred or required.
+	BYOK string
 	// CreatedAt and UpdatedAt are set by the store.
 	CreatedAt, UpdatedAt time.Time
 	// DeletedAt is when the tenant was deleted, or zero.
@@ -34,7 +37,7 @@ func (t *Tenant) Deleted() bool { return !t.DeletedAt.IsZero() }
 
 // Config returns the tenant as a config tenant, without keys.
 func (t *Tenant) Config() config.Tenant {
-	return config.Tenant{ID: t.ID, Policy: t.Policy, RateLimit: t.RateLimit, Budgets: t.Budgets}
+	return config.Tenant{ID: t.ID, Policy: t.Policy, RateLimit: t.RateLimit, Budgets: t.Budgets, BYOK: t.BYOK}
 }
 
 // Key is a control-plane API key. Only its hash is stored.

@@ -49,11 +49,14 @@ prompts, responses, API keys, the admin token, DSNs or Redis passwords.
   [State Redis down (budgets and rate limits)](#state-redis-down-budgets-and-rate-limits) ·
   [Postgres down](#postgres-down) ·
   [Control plane not syncing](#control-plane-not-syncing) ·
+  [KMS unavailable](#kms-unavailable) ·
   [Embedding deployment down](#embedding-deployment-down)
 - Providers: [Provider outage and open breakers](#provider-outage-and-open-breakers) ·
   [Hedging: tuning and alerts](#hedging-tuning-and-alerts) ·
   [Every candidate failing: 503 no_healthy_upstream](#every-candidate-failing-503-no_healthy_upstream) ·
   [Provider key rejected](#provider-key-rejected) ·
+  [Tenant key rejected](#tenant-key-rejected) ·
+  [KEK rotation and rewrap](#kek-rotation-and-rewrap) ·
   [Gemini tool calls rejected: missing thought signature](#gemini-tool-calls-rejected-missing-thought-signature)
 - Money: [Budget exhausted](#budget-exhausted) ·
   [Usage events dropped](#usage-events-dropped) ·
@@ -262,6 +265,58 @@ control_plane_unavailable` and change nothing (`GET /admin/v1/control-plane`:
 `"writable": false`). `GET /admin/v1/control-plane` shows the id each
 replica holds.
 
+## KMS unavailable
+
+**Symptom.** Tenants that bring their own key (`byok`) get
+`503 credential_unavailable` ("cannot be decrypted right now") on some or
+all of their providers, or, in `preferred` mode, are served by other
+providers with the operator's key. Credential writes through the admin API
+answer `503 credentials_unavailable` ("The KMS is unavailable").
+
+**Signal.** `switchyard_kms_requests_total{result="error"|"timeout"}`
+rising; `switchyard_credential_resolutions_total{result="failed"}` and
+`{result="stale"}`; `switchyard_credential_ineligible_total{reason="credential_unavailable"}`;
+WARN lines "a tenant credential cannot be used" (with `credential_id` and
+the KMS's error: backend, operation and HTTP status, never a token).
+
+**Impact.** Credentials a replica decrypted within the last
+`control_plane.credentials.cache_ttl` (10 minutes) keep working, and for up
+to one more TTL while the KMS fails (`stale`). An uncached credential —
+a new one, one just replaced, a replica that just started — makes its
+provider ineligible for its tenant: the gateway never falls back to the
+operator's key for a tenant that expected to pay. Tenants without `byok`
+and configuration tenants' credentials are unaffected; so is everything
+else.
+
+**What to do.** Check the KMS itself (Vault sealed or its token expired,
+AWS credentials or STS, the GCE metadata server or the service account's
+key, network policy). For Vault with `token_file`, make sure the agent
+renews the file; the gateway reads it again every 30 seconds and after a
+403. A static `vault.token` is **never renewed** by the gateway: a
+non-periodic token expires (Vault's default max TTL is 32 days) and every
+credential becomes unavailable; use a periodic token, or `token_file`
+with a Vault agent. When the KMS refuses AWS temporary credentials as
+expired or unknown, or answers 401 to a Cloud KMS token, the gateway drops
+them and fetches new ones at once (one retry per call). A permission error
+(`AccessDeniedException`, 403 `PERMISSION_DENIED`) is usually IAM or the
+key policy, not the gateway: Cloud KMS keeps its token, and AWS with
+temporary credentials (EKS web identity) assumes the role again at most
+once a minute, then retries the call once. That is also how the gateway
+recovers after IAM **Revoke active sessions** on its role (calls signed
+with an older session get `AccessDeniedException`): within a minute, with
+no restart. With static `AWS_ACCESS_KEY_ID` credentials, a denial is
+returned as is: fix IAM, or rotate the keys and restart. With an AWS alias `key_id`
+whose ARN does not name its account, the first unwrap after a restart
+makes one Encrypt to learn the account. While the KMS fails, that shows
+as unavailable, not as a retired key. The 503's message says
+whether no KMS is configured, the credential is under a retired key (list
+it in `previous_key_ids`, or rewrap), its ciphertext does not open, or the
+KMS is unreachable. Failures are remembered for 10 seconds per credential, so recovery
+shows within that once the KMS answers. If the outage will outlast the
+cache, a tenant in `required` mode cannot be served: tell it, or switch it
+to `preferred` (`PATCH /admin/v1/tenants/<id>` `{"byok":"preferred"}`)
+only if it agrees to be served with your keys meanwhile.
+
 ## Embedding deployment down
 
 **Symptom.** Near-duplicate requests stop being served from the semantic
@@ -291,7 +346,9 @@ answers, from other deployments, sometimes slower; `X-Switchyard-Route-Reason`
 shows `fallback:<kind>` and `X-Switchyard-Attempts` is above 1.
 
 **Signal.** `SwitchyardProviderErrorRateHigh` (more than 5 % of attempts
-failing for 5 minutes) and `SwitchyardCircuitBreakerOpen` (a breaker open
+failing for 5 minutes; refusals, rate limits and 404s count only for the
+operator's key, `credential="operator"`, since a tenant's own key being
+refused, rate-limited or denied a model is that tenant's matter) and `SwitchyardCircuitBreakerOpen` (a breaker open
 at least once every 3 minutes for 5 minutes: its probes keep failing; a
 breaker that tripped and then got no traffic sits half-open, without
 alerting, until a request probes it); "Upstream errors by provider", "Breaker states" and
@@ -447,11 +504,28 @@ reason is `API_KEY_INVALID` (and an unbilled project in an unsupported
 region with 400 `FAILED_PRECONDITION`); the gemini adapter counts both as
 auth failures too.
 
-**Signal.** `SwitchyardUpstreamAuthFailures`;
-`switchyard_upstream_requests_total{outcome="auth"}`.
+**Signal.** `SwitchyardUpstreamAuthFailures`, from
+`switchyard_credential_attempts_total{credential="operator",outcome="auth"}`
+(a tenant's own key that its provider refuses is the tenant's to fix:
+see [Tenant key rejected](#tenant-key-rejected));
+`switchyard_circuit_state{scope="operator_key"}`.
 
-**Impact.** That provider is effectively out (its breakers open); traffic
-moves to the others, at their price.
+**Impact.** That provider is effectively out for the operator's key.
+After `breaker.consecutive_failures` refusals in a row, the deployment's
+operator-key circuit opens for `breaker.open_for`. After that it is
+half-open, and `breaker.half_open_probes` operator-key requests probe it:
+one success closes it, one refusal opens it again. You can see the
+circuit in three places:
+- `operator_key` in `/admin/v1/providers`;
+- `switchyard_circuit_state{scope="operator_key"}`;
+- `switchyard_circuit_transitions_total{scope="operator_key"}`.
+
+The deployment's own breaker (`scope="deployment"`) stays closed, so
+tenants with their own keys keep the deployment. The operator's traffic
+moves to the others, at their price. A deployment that refuses every key
+for a reason other than the key (an egress or WAF block) no longer trips
+its breaker: each tenant with its own key finds that out separately, its
+credential rejected after one attempt.
 
 **What to do.** The key is missing, wrong, revoked or out of credit. With
 the compose stack, a provider whose key is not in `.env` gets an empty key:
@@ -459,6 +533,91 @@ either set it, or keep `auto` off that provider with `SWITCHYARD_ALLOW`
 (for example `*@openai`). Fix the key in `.env` and run
 `docker compose up -d --force-recreate gateway`; with `${file:...}`
 secrets, replace the file and reload.
+
+## Tenant key rejected
+
+**Symptom.** A tenant that brings its own key gets `400
+tenant_credential_rejected` ("The upstream provider rejected your
+organization's own API key"), or, in `preferred` mode, is served by other
+providers; `429 tenant_credential_rate_limited` while its key cools down
+after a 429.
+
+**Signal.** `switchyard_credential_attempts_total{credential="tenant",outcome="auth"}` (and `{credential="tenant",outcome="rate_limited"}` for its 429s, `{credential="tenant",outcome="not_found"}` for 404s: a model the tenant's organization or project may not use, which takes the credential out of that deployment only, like a 403);
+`switchyard_credential_ineligible_total{reason="credential_rejected"}`;
+WARN "upstream rejected a tenant's own credential" with `credential_id`;
+the credential's `status` is `rejected` (or `rate_limited`) on
+`GET /admin/v1/tenants/<id>/credentials/<cred>` (as the replica that
+answers sees it).
+
+**Impact.** That tenant only: its key is out of its routing until the
+credential is replaced, or until `control_plane.credentials.recheck_interval`
+(5 minutes) passes, when one request tries it again. The deployment's
+breaker and cooldown are untouched: other tenants keep being served there,
+with the operator's key or their own.
+
+**What to do.** It is the tenant's to fix (a revoked key, no credit, the
+wrong project). The tenant, or you, replaces it:
+`PUT /admin/v1/tenants/<id>/credentials/<cred>?verify=true` with
+`{"api_key":"…"}`, which checks the new key with the provider before
+storing it. A configuration tenant's key is in the file
+(`tenants[].credentials`): fix it and reload.
+
+## KEK rotation and rewrap
+
+To rotate the key-encryption key that wraps the credentials' data keys:
+
+1. **Make a new key active**, keeping the old one readable.
+   `local`: add a key (`openssl rand -base64 32`) to
+   `control_plane.credentials.kms.local.keys`, set `active` to its id, keep
+   the old entry, and restart (the KMS settings are restart-only). Vault:
+   `vault write -f transit/keys/<key>/rotate` (no restart). AWS has three
+   cases:
+   - **Automatic rotation** (KMS's own yearly rotation, or
+     `RotateKeyOnDemand`) is transparent. The key's ARN does not change,
+     KMS decrypts with every earlier backing key, and nothing needs moving.
+   - **Re-pointing an alias.** With `key_id` an alias (`alias/<name>` or
+     its ARN), `aws kms update-alias` to another key of the same account
+     and region needs no config change and no restart. Every replica keeps
+     opening the credentials under the alias's previous key, because with
+     an alias, unwrap accepts any key of the alias's account and region.
+     New credentials go to the new key, and the rewrap (step 2) moves the
+     old ones: it asks KMS which key the alias names now. Keep the old key
+     enabled until step 3.
+   - **Changing `key_id` to another key ARN or key id.** That key is the
+     only one unwrap accepts, so first add the old key's ARN (or key id) to
+     `previous_key_ids`, keep the old key enabled, and restart.
+     `previous_key_ids` takes key ARNs or key ids, never an alias
+     (validation refuses one): a credential records the key ARN that
+     wrapped it. When the old `key_id` was an alias, list the key or keys
+     it pointed to (`aws kms describe-key --key-id alias/<name>` shows the
+     current one; the rewrap's `failed_ids` and the log name any other).
+
+   Cloud KMS: rotate the key (a new primary version); the old versions stay
+   enabled, and every version of `key` is accepted.
+2. **Rewrap** every credential to the active key, page by page, until
+   `has_more` is false:
+
+   ```sh
+   after=""
+   while :; do
+     r=$(curl -s -H "$AUTH" -H "$JSON" $ADMIN/admin/v1/credentials/rewrap -d "{\"after\":\"$after\",\"limit\":500}")
+     echo "$r"
+     [ "$(echo "$r" | jq -r .has_more)" = true ] || break
+     after=$(echo "$r" | jq -r .next_after)
+   done
+   ```
+
+   It only replaces each credential's wrapped data key (the ciphertext
+   stays), is idempotent, and each moved credential gets a new version, so
+   every replica decrypts it again on its next use. Run it again for any
+   `conflicts`; `failed_ids` are credentials whose data key could not be
+   unwrapped (their key id is gone: re-create them).
+3. **Retire the old key** only once a full run reports `rewrapped: 0` and
+   `failed: 0`. For a changed AWS `key_id`, or a Cloud KMS `key` changed to
+   another key, keep the old key in `previous_key_ids` until then, because
+   unwrap refuses any other key. Then remove it from `local.keys` and
+   restart, or disable it in Vault (`min_decryption_version`) or the cloud
+   KMS (and drop it from `previous_key_ids`).
 
 ## Gemini tool calls rejected: missing thought signature
 
@@ -859,6 +1018,45 @@ A gateway key (`sy_...`) leaked into a repository, a log or a ticket.
    they started with until a restart (see
    [Config reload failed](#config-reload-failed)): restart the gateway if
    either uses that provider.
+
+### A tenant's provider key (bring your own key)
+
+A tenant's own provider key leaked (it never leaves the gateway in the
+clear, so the leak is the tenant's or its provider's):
+
+1. The tenant revokes it at the provider and creates a new one.
+2. Replace the credential: `PUT /admin/v1/tenants/<id>/credentials/<cred>?verify=true`
+   with `{"api_key":"<new>"}` (the tenant can, with its admin token). Every
+   replica uses the new key on its next request for it (a new version is
+   never served from the old cache entry). For a configuration tenant,
+   replace the secret behind `tenants[].credentials` and reload.
+   Deleting a credential clears its sealed key from the live row; dead
+   tuples, the WAL and backups keep the sealed blob until they expire
+   (never the plaintext), readable only with the KEK.
+3. If the database or a backup of it leaked too: the credentials in it are
+   sealed under the KMS and useless without it. If the KMS (or a `local`
+   KEK) leaked with it, rotate the KEK and rewrap (see
+   [KEK rotation and rewrap](#kek-rotation-and-rewrap)), and have every
+   tenant whose credentials were in that database rotate its provider keys.
+
+### A tenant admin token
+
+A tenant admin token (`sya_...`) leaked:
+
+1. Revoke it: `DELETE /admin/v1/tenants/<id>/admin-tokens/<token id>`
+   (the operator, or the tenant with another of its tokens). Every replica
+   refuses it within about a second.
+2. Create a replacement for the tenant
+   (`POST /admin/v1/tenants/<id>/admin-tokens`; the value is in that answer
+   only).
+   A replica that cannot reach the database keeps honoring the token
+   until it syncs again (it was valid when it last did): set
+   `control_plane.max_staleness`, or restart a partitioned replica.
+3. Assess: audit lines with `"actor":"<token id>"` show everything it did
+   (key and credential writes, purges). A tenant token could not reach
+   another tenant or any operator route, nor set a key's policy, tags or
+   rate limit; check the keys it created (`GET /admin/v1/tenants/<id>/keys`)
+   and revoke any you do not recognize.
 
 ### The admin token
 

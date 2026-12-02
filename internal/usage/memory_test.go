@@ -499,6 +499,7 @@ func randomEvents(t testing.TB, seed uint64, n int) []*Event {
 		}
 		if ev.Provider != "" {
 			ev.Deployment = ev.RequestedModel + "@" + ev.Provider
+			ev.Credential = pick(CredentialOperator, CredentialOperator, "cred_acme_openai", "config:anthropic")
 		}
 		if rng.IntN(10) == 0 {
 			ev.FallbackReason = "server_error"
@@ -521,6 +522,14 @@ func randomEvents(t testing.TB, seed uint64, n int) []*Event {
 		case 1:
 			ev.Tags = map[string]string{"team": pick("search", "ads"), "env": pick("prod", "dev")}
 		}
+		if rng.IntN(12) == 0 {
+			// Another payer's overhead of a request (P16): no request,
+			// tokens or cost of its own.
+			ev = &Event{ID: ev.ID + "/overhead/x", Time: ev.Time, Tenant: ev.Tenant, KeyID: ev.KeyID, Endpoint: ev.Endpoint,
+				RequestedModel: ev.RequestedModel, Provider: ev.Provider, Deployment: ev.Deployment, CostKnown: true,
+				OverheadCost: money(), Credential: pick(CredentialOperator, "acme/cred_acme_openai"), Tags: ev.Tags,
+				ConfigVersion: "v1", OverheadOnly: true}
+		}
 		events[i] = ev
 	}
 	return events
@@ -532,7 +541,7 @@ func reportQueries() []Query {
 	from := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	to := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	dims := []string{GroupByDay, GroupByModel, GroupByDeployment, GroupByProvider, GroupByKey, GroupByEndpoint,
-		GroupByStatusClass, GroupByCacheStatus, GroupByProfile, GroupByRoutingMode, GroupByCategory, "tag:team", "tag:env"}
+		GroupByStatusClass, GroupByCacheStatus, GroupByProfile, GroupByRoutingMode, GroupByCategory, GroupByCredential, "tag:team", "tag:env"}
 	var qs []Query
 	for _, tenant := range []string{"acme", "globex", "nobody", ""} {
 		qs = append(qs, Query{Tenant: tenant, From: from, To: to})
@@ -543,6 +552,7 @@ func reportQueries() []Query {
 			Query{Tenant: tenant, From: from, To: to, GroupBy: []string{GroupByModel, GroupByDay}, Limit: 25},
 			Query{Tenant: tenant, From: from, To: to, GroupBy: []string{"tag:team", GroupByProvider, GroupByStatusClass}},
 			Query{Tenant: tenant, From: from, To: to, GroupBy: []string{GroupByRoutingMode, GroupByProfile}},
+			Query{Tenant: tenant, From: from, To: to, GroupBy: []string{GroupByCredential, GroupByProvider}},
 			// A narrower window, inside one month and across a month boundary.
 			Query{Tenant: tenant, From: from.AddDate(0, 0, 3), To: from.AddDate(0, 0, 10), GroupBy: []string{GroupByKey}},
 			Query{Tenant: tenant, From: from.AddDate(0, 0, 25), To: from.AddDate(0, 1, 5), GroupBy: []string{GroupByDay}},
@@ -570,12 +580,18 @@ func checkTotalsAgainstEvents(t *testing.T, q Query, r *Report, events []*Event,
 		if (q.Tenant != "" && ev.Tenant != q.Tenant) || ev.Time.Before(q.From) || !ev.Time.Before(q.To) {
 			continue
 		}
+		// The shadow cost is on the operator-paid event (P16 review B20).
+		overhead = overhead.Add(shadowCost[rowKey{ev.Tenant, shadowCarried(ev)}])
+		if ev.OverheadOnly {
+			overhead = overhead.Add(ev.OverheadCost) // no request of its own
+			continue
+		}
 		n++
 		hit := ev.CacheStatus == CacheStatusExact || ev.CacheStatus == CacheStatusSemantic
 		if hit {
 			hits++
 		}
-		overhead = overhead.Add(ev.OverheadCost).Add(shadowCost[rowKey{ev.Tenant, ev.ID}])
+		overhead = overhead.Add(ev.OverheadCost)
 		if ev.CostKnown {
 			cost = cost.Add(ev.Cost)
 			baseline = baseline.Add(ev.BaselineCost)

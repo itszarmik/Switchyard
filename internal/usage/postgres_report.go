@@ -72,11 +72,13 @@ const cacheHitSQL = "cache_status IN ('" + CacheStatusExact + "', '" + CacheStat
 // aggregateSQL selects the sums an accumulator needs, in scanAccumulator's
 // order, from fromSQL. Money sums are exact NUMERIC values, read as text.
 var aggregateSQL = strings.Join(append(append([]string{
-	"count(*)",
-	"count(*) FILTER (WHERE status >= 400)",
-	"count(*) FILTER (WHERE NOT cost_known)",
-	"count(*) FILTER (WHERE " + cacheHitSQL + ")",
-	"count(*) FILTER (WHERE fallback_reason <> '')",
+	// Overhead-only rows (Event.OverheadOnly) are not requests: they add
+	// their overhead and nothing else (their tokens and costs are 0).
+	"count(*) FILTER (WHERE NOT overhead_only)",
+	"count(*) FILTER (WHERE NOT overhead_only AND status >= 400)",
+	"count(*) FILTER (WHERE NOT overhead_only AND NOT cost_known)",
+	"count(*) FILTER (WHERE NOT overhead_only AND " + cacheHitSQL + ")",
+	"count(*) FILTER (WHERE NOT overhead_only AND fallback_reason <> '')",
 	"COALESCE(sum(input_tokens), 0)::bigint",
 	"COALESCE(sum(cached_input_tokens), 0)::bigint",
 	"COALESCE(sum(cache_write_tokens), 0)::bigint",
@@ -91,7 +93,7 @@ var aggregateSQL = strings.Join(append(append([]string{
 }, qualitySQL()...),
 	// The sort key: known cost plus overhead, shadow cost included, as
 	// Totals.CostUSD.
-	"COALESCE(sum(cost_usd) FILTER (WHERE cost_known), 0) + COALESCE(sum(overhead_cost_usd), 0) + COALESCE(sum(s_cost), 0) AS sort_cost",
+	"COALESCE(sum(cost_usd) FILTER (WHERE cost_known), 0) + COALESCE(sum(overhead_cost_usd), 0) + COALESCE(sum(c_cost), 0) AS sort_cost",
 ), ",\n\t")
 
 // aggregateColumns is the number of columns aggregateSQL selects: 16, the
@@ -99,14 +101,25 @@ var aggregateSQL = strings.Join(append(append([]string{
 const aggregateColumns = 16 + qualityColumns + 1
 
 // fromSQL is the FROM clause of a report: the events, each joined to the
-// shadow evaluation and the feedback of its tenant and ID, if any. Both
-// have the key (tenant, request_id), so the joins never repeat an event.
-// Their columns are renamed (s_*, f_*) so that the events' own columns stay
-// unambiguous without a table name.
-const fromSQL = `usage_events
+// shadow evaluation and the feedback of its tenant and ID, if any, and to
+// the shadow evaluation whose cost it carries (c_cost; see
+// ShadowCarrierID: the request's own event when the operator paid it,
+// else its operator overhead-only event, whose ID ends in
+// OperatorOverheadSuffix). All three have the key (tenant, request_id),
+// so the joins never repeat an event. Their columns are renamed (s_*,
+// c_*, f_*) so that the events' own columns stay unambiguous without a
+// table name.
+var fromSQL = `usage_events
 	LEFT JOIN (SELECT tenant AS s_tenant, request_id AS s_request_id, error_kind AS s_error_kind,
-		acceptable AS s_acceptable, shadow_cost_usd AS s_cost FROM shadow_evals) AS s
+		acceptable AS s_acceptable FROM shadow_evals) AS s
 		ON s.s_tenant = usage_events.tenant AND s.s_request_id = usage_events.id
+	LEFT JOIN (SELECT tenant AS c_tenant, request_id AS c_request_id, shadow_cost_usd AS c_cost FROM shadow_evals) AS c
+		ON c.c_tenant = usage_events.tenant AND c.c_request_id = CASE
+			WHEN NOT usage_events.overhead_only AND usage_events.credential IN ('` + CredentialOperator + `', '') THEN usage_events.id
+			WHEN usage_events.overhead_only AND usage_events.credential = '` + CredentialOperator + `'
+				AND right(usage_events.id, ` + strconv.Itoa(len(OperatorOverheadSuffix)) + `) = '` + OperatorOverheadSuffix + `'
+				THEN left(usage_events.id, -` + strconv.Itoa(len(OperatorOverheadSuffix)) + `)
+		END
 	LEFT JOIN (SELECT tenant AS f_tenant, request_id AS f_request_id, score AS f_score FROM feedback) AS f
 		ON f.f_tenant = usage_events.tenant AND f.f_request_id = usage_events.id`
 
@@ -135,7 +148,7 @@ func qualitySQL() []string {
 		)
 	}
 	return append(cols,
-		"COALESCE(sum(s_cost), 0)::text",
+		"COALESCE(sum(c_cost), 0)::text",
 		"count(*) FILTER (WHERE f_score = -1)",
 		"count(*) FILTER (WHERE f_score = 0)",
 		"count(*) FILTER (WHERE f_score = 1)",
@@ -168,6 +181,8 @@ func dimensionSQL(g string, arg int) string {
 		return "routing_mode"
 	case GroupByCategory:
 		return "category"
+	case GroupByCredential:
+		return "credential"
 	}
 	return "COALESCE(tags ->> $" + strconv.Itoa(arg) + ", '')"
 }

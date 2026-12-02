@@ -233,6 +233,7 @@ var ledgerColumns = []string{
 	"category",
 	"cache_write_1h_tokens",
 	"hedge", "hedge_delay_ms", "hedge_overhead_cost_usd",
+	"credential", "overhead_only",
 }
 
 // WriteBatch implements batchStore. It copies the batch into a temporary
@@ -357,6 +358,7 @@ func eventRow(ev *Event) []any {
 		cleanText(ev.Category),
 		ev.Tokens.CacheWrite1h,
 		cleanText(ev.Hedge), ev.HedgeDelayMS, numeric(ev.HedgeOverheadCost),
+		cleanText(ev.Credential), ev.OverheadOnly,
 	}
 }
 

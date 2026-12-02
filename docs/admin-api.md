@@ -59,6 +59,11 @@ JSON="Content-Type: application/json"
 | `GET`, `POST /admin/v1/tenants/{id}/keys` | List and create a tenant's API keys |
 | `GET`, `PATCH`, `DELETE /admin/v1/keys/{id}` | Read, change and revoke a key |
 | `POST /admin/v1/keys/{id}/rotate` | Rotate a key |
+| `GET`, `POST /admin/v1/tenants/{id}/credentials` | List and store a tenant's own provider keys ([bring your own key](#bring-your-own-key-credentials)) |
+| `GET`, `PUT`, `DELETE /admin/v1/tenants/{id}/credentials/{cred}` | Read, replace and delete a credential |
+| `POST /admin/v1/credentials/rewrap` | Move every credential's data key to the KMS's active key |
+| `GET`, `POST /admin/v1/tenants/{id}/admin-tokens` | List and create a tenant's admin tokens |
+| `DELETE /admin/v1/tenants/{id}/admin-tokens/{tok}` | Revoke a tenant admin token |
 
 Errors use the gateway's OpenAI-shaped envelope, with `param` naming the
 field at fault when there is one:
@@ -67,11 +72,13 @@ field at fault when there is one:
 {"error":{"message":"budgets[0].limit_usd: must be greater than 0","type":"invalid_request_error","param":"budgets[0].limit_usd","code":"invalid_value"}}
 ```
 
-Every write (reload, purge, and each tenant and key write) logs an audit
-line (`"msg":"audit"`) with its `action`, its `result` (`ok`, `rejected` or
-`error`), the client's `remote_ip`, the request ID and the IDs involved, and
-for a refusal its `reason` (the error code). Audit lines never carry a key,
-a hash, a token or a request body.
+Every write (reload, purge, and each tenant, key, credential and admin
+token write) logs an audit line (`"msg":"audit"`) with its `action`, its
+`result` (`ok`, `rejected` or `error`), the client's `remote_ip`, its
+`actor` (`operator`, or the id of the tenant admin token that made it, with
+`actor_tenant`), the request ID and the IDs involved, and for a refusal its
+`reason` (the error code). Audit lines never carry a key, a hash, a token or
+a request body.
 
 ## Operations
 
@@ -83,6 +90,14 @@ curl -s -H "$AUTH" $ADMIN/admin/v1/providers
 
 Each provider's deployments with their breaker state, cooldowns, latency
 estimates and in-flight count, plus the budget store's status. No secrets.
+Each deployment has two circuits, with the same fields (`state`,
+`next_transition`, `consecutive_failures`, `probes_in_flight`):
+- `breaker` is the deployment's own circuit, opened by failures of the
+  deployment (5xx, timeouts, connection errors) with any key.
+- `operator_key` is the operator key's circuit, opened when the provider
+  refuses the operator's key (401, 402, 403) `breaker.consecutive_failures`
+  times in a row. It keeps only the operator's key off the deployment:
+  tenants with their own keys keep using it.
 
 ### GET /admin/v1/usage
 
@@ -162,6 +177,7 @@ A **tenant**:
   "policy": "gold",
   "rate_limit": {"requests_per_minute": 600, "burst": 100, "max_concurrent_streams": 0},
   "budgets": [{"scope": "tenant", "window": "month", "limit_usd": "2000", "soft_at": 0.8, "on_exhausted": "block", "soft_profile": "cheap"}],
+  "byok": "off",
   "created_at": "2026-11-30T12:00:00Z",
   "updated_at": "2026-11-30T12:00:00Z",
   "deleted_at": null,
@@ -283,7 +299,9 @@ curl -s -H "$AUTH" -H "$JSON" $ADMIN/admin/v1/tenants -d '{
 
 `201` with the tenant, `Location` and `ETag`. Fields: `id` (optional),
 `policy` (a policy of the configuration in force, or empty for the default),
-`rate_limit`, `budgets`. The same validation as a config tenant applies.
+`rate_limit`, `budgets`, `byok` (`off`, `preferred` or `required`; see
+[bring your own key](#bring-your-own-key-credentials)). The same validation
+as a config tenant applies.
 `409 id_conflict` when the id is used, by the database (even a deleted
 tenant) or the configuration. Audited as `tenant.create`.
 
@@ -302,7 +320,7 @@ curl -s -H "$AUTH" -H "$JSON" -H 'If-Match: "v42"' -X PATCH $ADMIN/admin/v1/tena
   -d '{"rate_limit": {"requests_per_minute": 1200, "burst": 0}, "policy": null}'
 ```
 
-JSON merge semantics on `policy`, `rate_limit` and `budgets`: a field left
+JSON merge semantics on `policy`, `rate_limit`, `budgets` and `byok`: a field left
 out keeps its value, `null` resets it (no policy override, no rate limit,
 no budgets), and a value replaces it whole. `200` with the tenant. Audited
 as `tenant.update`.
@@ -313,8 +331,9 @@ as `tenant.update`.
 curl -s -H "$AUTH" -X DELETE $ADMIN/admin/v1/tenants/acme
 ```
 
-Soft-deletes the tenant and revokes all its keys in the same write: they are
-refused on every replica within about a second. `200` with the tenant
+Soft-deletes the tenant and revokes all its keys and admin tokens, and
+deletes its credentials, in the same write: they are refused on every
+replica within about a second. `200` with the tenant
 (`deleted_at` set). Deleting a deleted tenant changes nothing and answers
 `200`. Audited as `tenant.delete`.
 
@@ -392,6 +411,209 @@ as `previous`. A revoked or expired key cannot be rotated:
 `409 key_inactive` (create a new key instead). Audited as `key.rotate` (with
 `new_key_id` and `grace`).
 
+## Bring your own key: credentials
+
+A tenant's **credential** is its own API key for one configured provider
+(DESIGN §16.2). Its id is unique within its tenant (another tenant may use
+the same id); `operator` and ids starting with `config` are reserved for
+the usage ledger (400 `invalid_request`). With the tenant's `byok` mode `preferred` or `required`
+(set on `POST` or `PATCH /admin/v1/tenants/{id}`, `{"byok":"required"}`),
+its requests to that provider's deployments carry the credential's key
+instead of the operator's. A tenant has at most one active credential per
+provider. Credentials belong to database tenants: a configuration tenant
+declares its own in the file (`tenants[].credentials`), and the API answers
+`409 read_only_source` for it.
+
+Storing a credential needs a KMS (`control_plane.credentials.kms.backend`);
+without one, writes answer `503 credentials_unavailable`. The key is sealed
+before it is stored: AES-256-GCM under a fresh data key, bound to its
+tenant, credential id and provider, the data key wrapped by the KMS. The
+answer, listings, logs and audit lines never show it again, only its last
+four characters (`hint`).
+
+```json
+{
+  "object": "credential",
+  "id": "cred_3f2a…",
+  "tenant": "acme",
+  "provider": "openai",
+  "hint": "Xy7Q",
+  "kms": {"backend": "vault", "key_id": "switchyard:v3"},
+  "status": "active",
+  "created_at": "…", "updated_at": "…", "deleted_at": null,
+  "version": 57
+}
+```
+
+`status` is `active` or `deleted`, or, as the serving replica's routing
+knows it, `rejected` (the provider refused the key, for every model with a
+401 or 402, for one model with a 403 or a 404, a model the key's
+organization or project may not use: it is out of the tenant's routing
+there until it is replaced or `recheck_interval` passes) or `rate_limited`
+(in its cooldown). A tenant admin token sees `kms.backend` but not
+`kms.key_id` (the operator's key: an AWS key ARN names the operator's
+account).
+
+### GET /admin/v1/tenants/{id}/credentials
+
+The tenant's credentials, paged like the other listings
+(`?include_revoked=true` adds the deleted ones).
+
+### POST /admin/v1/tenants/{id}/credentials
+
+```sh
+curl -s -H "$AUTH" -H "$JSON" "$ADMIN/admin/v1/tenants/acme/credentials?verify=true" \
+  -d '{"provider":"openai","api_key":"sk-…"}'
+# {"object":"credential","id":"cred_…","provider":"openai","hint":"Xy7Q",…,"verified":true}
+```
+
+`provider` is a provider id of the configuration; `id` is optional
+(`cred_` and 20 hex digits by default). `api_key` is 16 to 4096 characters
+without whitespace (the hint is never most of the key). With `?verify=true`, the gateway first makes one cheap
+authenticated call to the provider with the key, through the provider's own
+configuration (it lists the provider's models): a key the provider refuses
+answers `400 credential_rejected` and nothing is stored; a provider that
+cannot be reached answers `502 verification_unavailable` and nothing is
+stored either. Verifications are limited to 5 a minute per tenant on each
+replica (429 `verify_rate_limited` with `Retry-After`). The count is in
+the replica's memory, so behind a load balancer over N replicas a tenant
+may verify up to 5×N keys a minute. A request takes a verification only
+once it has passed every other check, just before the provider call: a
+malformed body, a bad id or provider, or a stale `If-Match` uses none.
+Storing without `?verify=true` is not limited. A second active credential for the same provider is `409
+credential_conflict`: replace the first.
+
+### GET /admin/v1/tenants/{id}/credentials/{cred}
+
+One credential, with its `ETag`. Another tenant's credential is `404
+credential_not_found`.
+
+### PUT /admin/v1/tenants/{id}/credentials/{cred}
+
+Replaces the key, `{"api_key":"…"}` (the only field), with `If-Match`
+optional and `?verify=true` as on create. The credential keeps its id and
+provider and gets a new version: every replica decrypts the new key on its
+next use and never serves the old one again, and a rejection or cooldown of
+the old key ends.
+
+### DELETE /admin/v1/tenants/{id}/credentials/{cred}
+
+Deletes the credential (soft: the row stays for its history), destroying
+its ciphertext and wrapped key in the row. In `preferred` mode the tenant's
+requests go back to the operator's key for that provider; in `required`
+mode the provider is no longer eligible for it.
+
+### POST /admin/v1/credentials/rewrap
+
+Operator only. Moves a page of every tenant's credentials to the KMS's
+active key, each in a write of its own that keeps the ciphertext and
+changes only the wrapped data key and its key id (and the version). It is
+idempotent: a credential already under the active key is left alone. The
+body is optional: `{"after":"<cursor>","limit":100}` (1 to 1000).
+
+```sh
+curl -s -H "$AUTH" -X POST $ADMIN/admin/v1/credentials/rewrap
+# {"object":"credential_rewrap","kms":{"backend":"local","key_id":"k2"},"examined":100,"rewrapped":97,"unchanged":3,"conflicts":0,"failed":0,"failed_ids":[],"has_more":true,"next_after":"acme/cred_…"}
+```
+
+Repeat with `after` set to `next_after` (`<tenant>/<credential id>`)
+until `has_more` is false. Each credential has a budget of its own (30s),
+a credential already under the active key id is skipped without a KMS
+call, and a client that goes away ends the page at the last credential
+handled (`next_after`), so nothing healthy is ever reported as failed.
+`conflicts` counts credentials replaced or deleted meanwhile (run again);
+`failed_ids` (`<tenant>/<credential id>`) names those whose data key
+could not be unwrapped or wrapped again; the log says why (a key id the
+KMS no longer has, or a KMS error: rerun). For the `local` backend, keep the old key listed in
+`control_plane.credentials.kms.local.keys` until the rewrap is done; for
+Vault, Transit decrypts every version it keeps; AWS KMS's own key rotation
+is transparent (the key id stays), so a rewrap moves credentials only after
+`key_id` changes or its alias is re-pointed; Cloud KMS decrypts with any
+enabled version. The AWS and Cloud KMS backends unwrap only with keys the
+operator chose; a credential under any other key is refused (fail
+closed):
+- AWS with `key_id` a key ARN or key id: that key, or one listed in
+  `previous_key_ids`.
+- AWS with `key_id` an alias: any key of the alias's account and region,
+  so re-pointing the alias keeps the credentials under its previous key
+  working, or one listed in `previous_key_ids`.
+- Cloud KMS: any version of `key`, or of a key in `previous_key_ids`.
+
+So list the old key in `previous_key_ids` while a change of `key_id` is
+rewrapped. With an alias, `kms.key_id` in the answer is the key the alias
+names now (learned with one Encrypt): a credential already under it is
+counted `unchanged` with no KMS call.
+
+### Credential errors
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `credential_rejected` | `?verify=true` and the provider refused the key |
+| 400 | `invalid_value`, `invalid_verify` | A bad `provider`, `api_key`, `id` or `verify` |
+| 404 | `credential_not_found` | No such credential for this tenant |
+| 409 | `credential_conflict` | The tenant already has a credential for the provider |
+| 429 | `verify_rate_limited` | More than 5 `?verify=true` a minute for the tenant |
+| 409 | `read_only_source` | A configuration tenant |
+| 502 | `verification_unavailable` | `?verify=true` and the provider could not be reached |
+| 503 | `credentials_unavailable` | No KMS configured, or the KMS failed; nothing changed |
+
+## Tenant admin tokens
+
+A **tenant admin token** (`sya_` and 43 characters) lets a tenant manage its
+own keys and credentials without the operator's admin token. Only the
+operator creates one; its value is in the create answer only, and the
+database keeps its SHA-256 hash and last four characters.
+
+```sh
+curl -s -H "$AUTH" -H "$JSON" $ADMIN/admin/v1/tenants/acme/admin-tokens -d '{"id":"acme-ops","expires_at":"2027-06-01T00:00:00Z"}'
+# {"token":"sya_…","object":"admin_token","id":"acme-ops","tenant":"acme","hint":"9fQe","status":"active","expires_at":"…",…}
+curl -s -H "$AUTH" $ADMIN/admin/v1/tenants/acme/admin-tokens
+curl -s -H "$AUTH" -X DELETE $ADMIN/admin/v1/tenants/acme/admin-tokens/acme-ops
+```
+
+`status` is `active`, `expired` or `revoked`. A revoked or expired token
+stops working on every replica as soon as it applies the change (within
+the sync interval, about a second); a request with it gets `401
+invalid_admin_token`, which counts as a failed authentication. While the
+replica's data is older than `control_plane.max_staleness`, tenant tokens
+get `503 control_plane_stale` (not counted). Tenant admin tokens exist for
+database tenants only, and authenticate only while `server.admin_token` is
+set: without it the admin API is open to anyone who reaches the listener,
+as the operator.
+
+**What a tenant token may do.** Authorization is default-deny: only these
+routes take a tenant token, and only for its own tenant.
+
+| Route | A tenant token |
+|---|---|
+| `GET /admin/v1/tenants` | lists its own tenant only |
+| `GET /admin/v1/tenants/{id}` | its own tenant |
+| `GET`, `POST /admin/v1/tenants/{id}/keys` | its own tenant's keys; a key it creates may set `id`, `hash` and `expires_at`, not `tags`, `policy` or `rate_limit` (`403 forbidden_scope`, naming the field) |
+| `GET`, `PATCH`, `DELETE /admin/v1/keys/{id}`, `POST …/rotate` | its own tenant's keys; a patch may set `expires_at` only |
+| `GET`, `POST`, `PUT`, `DELETE …/credentials` | its own tenant's credentials |
+| `GET …/admin-tokens`, `DELETE …/admin-tokens/{tok}` | its own tenant's tokens (it may revoke itself) |
+| `GET /admin/v1/usage` | its own tenant's report (`?tenant=` may be omitted) |
+| `POST /admin/v1/cache/purge` | its own tenant's cache (`tenant` may be omitted) |
+
+Every other route (`/providers`, `/reload`, `/control-plane`, tenant
+creation, change and deletion, `/credentials/rewrap`, admin token creation)
+answers `403 forbidden_scope`, audited with the actor. Another tenant's
+objects, configuration keys included, answer `404`, exactly as missing
+ones do, checked before anything else looks at them (the cache purge
+answers `400 unknown_tenant`, its answer for any unknown tenant).
+Credential ids are per tenant, so creating one never reveals another
+tenant's. **API key ids are global** (as since P14): creating a key with
+an id any tenant (or the configuration) uses answers `409 id_conflict`,
+which tells a token that the id exists. Key ids are not confidential;
+let the server generate them (`k_` and 20 hex digits), or use random
+ones, rather than names that say something about a customer.
+
+A tenant token may also clear an expiry the operator set on one of its
+keys (`expires_at: null`): expiry is the tenant's to manage. A replica
+that cannot sync keeps honoring a revoked tenant token until it syncs
+again; set `control_plane.max_staleness` to bound that. The admin guard (browser checks, the
+failure limiter) applies to tenant tokens as to the operator's.
+
 ## Propagation
 
 Each write is one Postgres transaction that takes a global version and sends
@@ -467,6 +689,13 @@ slightly different instants on different replicas. Keep the clocks in sync
 | `switchyard_control_plane_principals{source,kind}` | Tenants and keys in the directory by source |
 | `switchyard_control_plane_skipped_total{reason}` | Database entries that started being skipped |
 | `switchyard_control_plane_stale_rejections_total` | Database keys refused past `max_staleness` |
+| `switchyard_kms_requests_total{backend,op,result}` | Calls to the credentials' KMS: `wrap`, `unwrap` or `token`; `ok`, `error` or `timeout` |
+| `switchyard_kms_request_duration_seconds{backend,op}` | Their duration |
+| `switchyard_credential_resolutions_total{result}` | Credentials looked up for requests: `hit`, `decrypted`, `stale` (served past the TTL while the KMS fails), `failed`, `negative` |
+| `switchyard_credential_cache_entries` | Decrypted credentials the replica holds |
+| `switchyard_credential_ineligible_total{provider,reason}` | Providers left out of a request for its tenant's credential: `credential_unavailable`, `credential_rejected`, `credential_rate_limited`, `byok_required` |
+| `switchyard_credential_attempts_total{provider,credential,outcome}` | Upstream attempts whose provider refused (`auth`) or rate-limited (`rate_limited`) the key they were made with, or answered 404 to a tenant's key (`not_found`, a model its organization may not use); `credential` is `operator` (the operator's key) or `tenant` (a tenant's own key), never a tenant or credential id |
+| `switchyard_upstream_requests_total{provider,model,outcome,credential}` | Every upstream attempt by outcome; `credential` as above, so a tenant key's `auth` and `rate_limited` can be told from the provider's own failures |
 
 The budget utilization gauge (`switchyard_budget_utilization_ratio`) covers
 the configuration's budgets only: the database's are enforced the same way,

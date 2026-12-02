@@ -97,14 +97,17 @@ type timeouts struct {
 
 // Adapter calls one Anthropic provider. It is safe for concurrent use.
 type Adapter struct {
-	id        string
-	endpoint  string
-	apiKey    string
-	forward   []string
-	timeouts  timeouts
-	client    *http.Client
-	dialer    *net.Dialer // bounds connection setup by the connect timeout
-	userAgent string
+	id       string
+	endpoint string
+	apiKey   string
+	// operatorKey is the provider's configured key on a view made for a
+	// tenant's key (withKey), or "".
+	operatorKey string
+	forward     []string
+	timeouts    timeouts
+	client      *http.Client
+	dialer      *net.Dialer // bounds connection setup by the connect timeout
+	userAgent   string
 	// now is the clock behind the created field of responses and chunks.
 	now func() time.Time
 }
@@ -176,6 +179,7 @@ func (a *Adapter) CloseIdleConnections() { a.client.CloseIdleConnections() }
 // including the body. first_token does not apply: the response headers
 // arrive only after the whole generation.
 func (a *Adapter) Chat(ctx context.Context, req *providers.Request) (*providers.Response, error) {
+	a = a.withKey(req.APIKey)
 	body, err := a.translate(req, false)
 	if err != nil {
 		return nil, err
@@ -219,6 +223,7 @@ func (a *Adapter) Chat(ctx context.Context, req *providers.Request) (*providers.
 // wait for the first event, idle each gap between events, and total the
 // whole call.
 func (a *Adapter) ChatStream(ctx context.Context, req *providers.Request) (providers.Stream, error) {
+	a = a.withKey(req.APIKey)
 	body, err := a.translate(req, true)
 	if err != nil {
 		return nil, err
@@ -367,9 +372,11 @@ func (a *Adapter) requestID(h http.Header) string {
 	return rid
 }
 
-// containsKey reports whether b contains the provider's API key.
+// containsKey reports whether b contains the provider's API key, or, for
+// a request with a tenant's key (see withKey), either key.
 func (a *Adapter) containsKey(b []byte) bool {
-	return a.apiKey != "" && bytes.Contains(b, []byte(a.apiKey))
+	return a.apiKey != "" && bytes.Contains(b, []byte(a.apiKey)) ||
+		a.operatorKey != "" && bytes.Contains(b, []byte(a.operatorKey))
 }
 
 // unsupported is a request the adapter rejects before calling the

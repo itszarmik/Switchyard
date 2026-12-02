@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"switchyard/internal/config"
@@ -157,6 +158,30 @@ type Event struct {
 	HedgeDelayMS      float64
 	HedgeOverheadCost Money
 
+	// Credential is who paid the provider that served the request (bring
+	// your own key, DESIGN §16.2): CredentialOperator for the operator's
+	// key, or the tenant credential's id ("config:<provider>" for one of
+	// the configuration). "" for a request no provider served, such as a
+	// cache hit. Budgets count the cost either way: a budget measures
+	// spend, whoever pays.
+	Credential string
+	// OverheadOnly marks an event that carries only the overhead another
+	// payer than the request's own paid (P16): a tenant's billed attempt
+	// on its key before the operator's key served the request, or the
+	// operator's semantic-cache embedding of a tenant-paid request. Its ID
+	// is the request's with a suffix; reports add its OverheadCost (and
+	// HedgeOverheadCost) under its Credential and count no request,
+	// error, token or cost for it. It carries the request's status, cache
+	// status and category, so it groups with it on those.
+	//
+	// Shadow and judge calls are always the operator's spend: the shadow
+	// evaluation's cost is reported with the request's event when the
+	// operator paid it (Credential CredentialOperator or ""), else with
+	// the request's operator overhead-only event, ID + OperatorOverheadSuffix,
+	// which the gateway records for every sampled request a tenant's key
+	// paid (P16 review B20; see ShadowCarrierID).
+	OverheadOnly bool
+
 	// Tags are the client's attribution tags (X-Switchyard-Tags).
 	Tags map[string]string
 
@@ -183,6 +208,32 @@ type Reporter interface {
 	Report(ctx context.Context, q Query) (*Report, error)
 }
 
+// CredentialOperator is Event.Credential for a request the operator's
+// provider key served.
+const CredentialOperator = "operator"
+
+// OperatorOverheadSuffix ends the ID of a request's overhead-only event
+// of the operator (Event.OverheadOnly).
+const OperatorOverheadSuffix = "/overhead/" + CredentialOperator
+
+// ShadowCarrierID returns the ID of the request whose shadow evaluation's
+// cost ev carries in reports, or "" when it carries none (P16 review B20).
+// The shadow and judge calls run on the operator's keys, so their cost
+// goes to an operator-paid event: the request's own event when the
+// operator paid it, else its operator overhead-only event. Each sampled
+// request has exactly one such event, so the cost is counted once.
+func ShadowCarrierID(ev *Event) string {
+	switch {
+	case !ev.OverheadOnly && (ev.Credential == CredentialOperator || ev.Credential == ""):
+		return ev.ID
+	case ev.OverheadOnly && ev.Credential == CredentialOperator:
+		if id, ok := strings.CutSuffix(ev.ID, OperatorOverheadSuffix); ok {
+			return id
+		}
+	}
+	return ""
+}
+
 // Routing modes recorded in Event.RoutingMode.
 const (
 	RoutingModeEnforce = "enforce"
@@ -203,6 +254,7 @@ const (
 	GroupByProfile     = "profile"      // Event.Profile
 	GroupByRoutingMode = "routing_mode" // Event.RoutingMode
 	GroupByCategory    = "category"     // Event.Category
+	GroupByCredential  = "credential"   // Event.Credential
 	GroupByTagPrefix   = "tag:"         // the tag's value, or "" if absent
 )
 

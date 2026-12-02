@@ -47,6 +47,7 @@ import (
 	"switchyard/internal/quality"
 	"switchyard/internal/ratelimit"
 	"switchyard/internal/router"
+	"switchyard/internal/secrets"
 	"switchyard/internal/usage"
 )
 
@@ -113,6 +114,14 @@ type Options struct {
 	// purge and the budget gauge. Nil means the configuration's tenants:
 	// each snapshot then builds a directory of its own from them.
 	Directory func() *controlplane.Directory
+	// Credentials resolves the database tenants' own provider keys (bring
+	// your own key, DESIGN §16.2). Nil makes every database credential
+	// unavailable: its provider is then ineligible for its tenant.
+	Credentials *secrets.CredentialResolver
+	// CredentialRecheck is how long a tenant key the provider refused
+	// stays out of routing before one request tries it again
+	// (control_plane.credentials.recheck_interval); 0 means the default.
+	CredentialRecheck time.Duration
 	// Offline makes a gateway for explaining routing decisions without
 	// live state (switchyard route explain): every deployment counts as
 	// healthy, latency estimates come from the catalog's hints, and every
@@ -173,6 +182,10 @@ type shared struct {
 	cache *cacheLayer
 	// affinity is the prompt-cache affinity store.
 	affinity *affinityLayer
+	// creds resolves tenant credentials, or is nil; credHealth is their
+	// health (bring your own key).
+	creds      *secrets.CredentialResolver
+	credHealth *credTracker
 }
 
 // snapshot is the gateway's state derived from one configuration. It is
@@ -258,6 +271,7 @@ func New(opts Options) (*Gateway, error) {
 		streams:     opts.Streams,
 		propagate:   opts.PropagateTrace,
 		dir:         opts.Directory,
+		creds:       opts.Credentials,
 	}
 	if sh.budgets == nil {
 		sh.budgets = budget.NewMemoryStore()
@@ -265,6 +279,7 @@ func New(opts Options) (*Gateway, error) {
 	if sh.now == nil {
 		sh.now = time.Now
 	}
+	sh.credHealth = newCredTracker(sh.now, opts.CredentialRecheck)
 	sh.cache = newCacheLayer(cfg.Cache, opts.Cache, sh.now)
 	sh.affinity = newAffinityLayer(cfg.PromptCache, opts.PromptCache, sh.now)
 	met, err := newMetrics(opts.Registry)

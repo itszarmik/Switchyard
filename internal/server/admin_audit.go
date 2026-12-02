@@ -42,14 +42,20 @@ func IsAuditLine(line []byte) bool {
 // Audit writes the audit line of an admin action (DESIGN §17): msg
 // "audit", the action (for example "config.reload" or "cache.purge"), its
 // result (AuditOK, AuditRejected or AuditError), the client's remote_ip,
-// then attrs, through the request's logger, so the line carries its
+// the actor (ActorOperator, or the tenant admin token's id with its
+// tenant as actor_tenant), then attrs, through the request's logger, so the line carries its
 // request_id. It is logged at INFO, or at WARN unless the result is ok.
 // The app's log writer waits for room for it in a full queue, up to a
 // bound, rather than dropping it (see IsAuditLine).
 // Callers must never pass the request body, a header or a token in attrs.
 func Audit(r *http.Request, action, result string, attrs ...slog.Attr) {
 	ctx := r.Context()
-	logAudit(ctx, reqctx.Logger(ctx), action, result, RemoteIP(r), attrs)
+	a := ActorFrom(ctx)
+	head := []slog.Attr{slog.String("actor", a.Name())}
+	if !a.Operator() {
+		head = append(head, slog.String("actor_tenant", a.TenantID))
+	}
+	logAudit(ctx, reqctx.Logger(ctx), action, result, RemoteIP(r), append(head, attrs...))
 }
 
 // AuditWithout is Audit for an action that has no HTTP request, such as a

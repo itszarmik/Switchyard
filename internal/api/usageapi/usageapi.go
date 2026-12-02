@@ -12,7 +12,8 @@
 //     days.
 //   - group_by is a comma-separated list of dimensions: day, model,
 //     deployment, provider, key, endpoint, status_class, cache_status,
-//     profile, routing_mode, category and tag:<name>.
+//     profile, routing_mode, category, credential (who paid the provider:
+//     operator, or the tenant credential's id) and tag:<name>.
 //   - limit caps the number of groups (default 1000, at most 10000).
 //
 // group_by may list at most 8 dimensions, at most 3 of them tags; more is
@@ -50,6 +51,7 @@ import (
 	"switchyard/internal/auth"
 	"switchyard/internal/config"
 	"switchyard/internal/reqctx"
+	"switchyard/internal/server"
 	"switchyard/internal/usage"
 )
 
@@ -70,6 +72,9 @@ const (
 	codeUnavailable  = "usage_unavailable"
 	codeBusy         = "report_busy"
 	codeAuth         = "invalid_api_key"
+	// codeTenantMissing answers a tenant admin token that names another
+	// tenant.
+	codeTenantMissing = "tenant_not_found"
 	// typeRateLimit is OpenAI's error type for request-rate 429s.
 	typeRateLimit = "requests"
 )
@@ -109,13 +114,22 @@ func TenantHandler(r usage.Reporter, opts Options) http.Handler {
 
 // AdminHandler serves GET /admin/v1/usage: the report of the tenant named
 // by the tenant parameter, or of every tenant without it. It belongs on
-// the admin listener.
+// the admin listener. A tenant admin token (DESIGN §17.2) reads its own
+// tenant's report only: without the parameter it gets that, and another
+// tenant's id answers 404 tenant_not_found, as an unknown tenant would.
 func AdminHandler(r usage.Reporter, opts Options) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		tenant := req.URL.Query().Get("tenant")
 		if tenant != "" && !config.ValidID(tenant) {
 			badRequest(w, "tenant", "tenant must be a tenant id: 1 to 63 characters from a-z, 0-9, '_' and '-'.")
 			return
+		}
+		if actor := server.ActorFrom(req.Context()); !actor.Operator() {
+			if tenant != "" && tenant != actor.TenantID {
+				apierror.WriteParam(w, http.StatusNotFound, apierror.TypeInvalidRequest, codeTenantMissing, "The tenant does not exist.", "tenant")
+				return
+			}
+			tenant = actor.TenantID
 		}
 		serve(w, req, r, opts, tenant)
 	})
@@ -237,7 +251,7 @@ func queryMessage(err error) string {
 	if i := strings.LastIndex(msg, usage.ErrInvalidQuery.Error()+": "); i >= 0 {
 		msg = msg[i+len(usage.ErrInvalidQuery.Error())+2:]
 	}
-	return "Invalid query: " + msg + ". The group_by dimensions are day, model, deployment, provider, key, endpoint, status_class, cache_status, profile, routing_mode, category and tag:<name>, each at most once, at most 8 of them and at most 3 tags."
+	return "Invalid query: " + msg + ". The group_by dimensions are day, model, deployment, provider, key, endpoint, status_class, cache_status, profile, routing_mode, category, credential and tag:<name>, each at most once, at most 8 of them and at most 3 tags."
 }
 
 // badRequest writes a 400 invalid_query error about param.

@@ -150,6 +150,9 @@ type Server struct {
 	adminToken    atomic.Pointer[[sha256.Size]byte]
 	// adminGuard, when set, limits failed admin authentications.
 	adminGuard AuthGuard
+	// tenantTokens, when set, checks tenant admin tokens (see
+	// SetTenantTokens).
+	tenantTokens TenantTokens
 	// adminHosts are the Host names a loopback admin listener accepts on
 	// /admin/v1/*, or nil for a listener on other interfaces (see
 	// guardAdmin).
@@ -270,11 +273,13 @@ func (s *Server) Handle(pattern string, h http.Handler) {
 // HandleAdmin registers h on the admin mux, with the same rules as Handle.
 // A route under /admin/v1/ requires the admin token, when one is set (see
 // requireAdminToken), with the guard set by SetAdminGuard, if any, after
-// the checks against browser requests (see guardAdmin).
+// the checks against browser requests (see guardAdmin). It is an operator
+// route: a tenant admin token gets 403 forbidden_scope (see
+// HandleAdminTenant for a route that takes them).
 func (s *Server) HandleAdmin(pattern string, h http.Handler) {
 	s.mustNotBeStarted("HandleAdmin")
 	if isAdminAPI(pattern) {
-		h = s.guardAdmin(s.requireAdminToken(requireJSON(h)))
+		h = s.guardAdmin(s.requireAdminToken(requireJSON(operatorOnly(h))))
 	}
 	s.adminMux.Handle(pattern, h)
 }

@@ -624,7 +624,7 @@ func TestCompletionAnnotations(t *testing.T) {
 		{"switchyard_requests_total", []string{EndpointChatCompletions, "2xx"}, 1},
 		{"switchyard_request_duration_seconds", []string{EndpointChatCompletions, "true"}, 1},
 		{"switchyard_overhead_duration_seconds", []string{EndpointChatCompletions}, 1},
-		{"switchyard_upstream_requests_total", []string{"gpt-test", "ok", "fake"}, 1},
+		{"switchyard_upstream_requests_total", []string{"operator", "gpt-test", "ok", "fake"}, 1},
 		{"switchyard_upstream_ttft_seconds", []string{"gpt-test", "fake"}, 1},
 		{"switchyard_upstream_duration_seconds", []string{"gpt-test", "fake"}, 1},
 	}

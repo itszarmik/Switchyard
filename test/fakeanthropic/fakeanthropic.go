@@ -134,6 +134,9 @@ type Options struct {
 	// Models lists the models the fake knows; any other gets a 404
 	// not_found_error. When empty, every model is accepted.
 	Models []string
+	// ExtraKeys are more keys accepted besides APIKey, such as tenants'
+	// own keys (bring your own key).
+	ExtraKeys []string
 	// APIKey, when set, must be presented in x-api-key; any other value
 	// gets a 401 authentication_error.
 	APIKey string
@@ -406,8 +409,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		out.error(http.StatusBadRequest, typeInvalidRequest, "Could not read the request body.")
 	case len(body) > maxBodyBytes:
 		out.error(http.StatusRequestEntityTooLarge, typeRequestTooLarge, "Request exceeds the maximum allowed number of bytes.")
-	case s.opts.APIKey != "" && r.Header.Get("X-Api-Key") != s.opts.APIKey:
+	case s.opts.APIKey != "" && r.Header.Get("X-Api-Key") != s.opts.APIKey && !slices.Contains(s.opts.ExtraKeys, r.Header.Get("X-Api-Key")):
 		out.error(http.StatusUnauthorized, typeAuthentication, "invalid x-api-key")
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+		out.json(http.StatusOK, []byte(`{"data":[],"has_more":false,"first_id":null,"last_id":null}`))
 	case r.Header.Get("Anthropic-Version") == "":
 		out.error(http.StatusBadRequest, typeInvalidRequest, "anthropic-version: header is required")
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/messages":
@@ -614,6 +619,13 @@ func (o *responder) scripted(status int, body []byte) {
 	if body == nil {
 		body = StatusBody(status)
 	}
+	o.w.Header().Set("Content-Type", "application/json")
+	o.writeHeader(status)
+	o.write(body)
+}
+
+// json sends a JSON body with status.
+func (o *responder) json(status int, body []byte) {
 	o.w.Header().Set("Content-Type", "application/json")
 	o.writeHeader(status)
 	o.write(body)

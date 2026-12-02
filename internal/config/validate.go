@@ -133,6 +133,8 @@ func (st *loadState) validate(c *Config) {
 	st.validateRateLimits(c)
 	st.validateTracing(&c.Telemetry.Tracing)
 	st.validateControlPlane(c)
+	st.validateTenantCredentials(c)
+	st.validateCredentials(c)
 	st.checkLiteralSecrets(c)
 }
 
@@ -569,6 +571,7 @@ func (st *loadState) validateTenantEntries(ts []Tenant) {
 			st.checkTags(kb+".tags", k.Tags)
 		}
 		st.validateTenantBudgets(t, base)
+		st.checkBYOK(base, t.BYOK)
 	}
 }
 

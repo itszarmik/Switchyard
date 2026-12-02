@@ -653,6 +653,20 @@ func TestRenderErrorsHideSecrets(t *testing.T) {
 		{"literal ledger DSN", inConfig(lit, "storage", "ledger", "dsn"), "config.storage.ledger.dsn"},
 		{"literal cache URL", inConfig(lit, "storage", "redis", "cache_url"), "config.storage.redis.cache_url"},
 		{"literal state URL", inConfig(lit, "storage", "redis", "state_url"), "config.storage.redis.state_url"},
+		{"literal default of a reference", inConfig("${ADMIN_TOKEN:-"+lit+"}", "server", "admin_token"), "config.server.admin_token"},
+		{"literal tenant credential", inConfig([]any{
+			map[string]any{"id": "acme", "byok": "preferred", "credentials": map[string]any{"openai": lit}},
+		}, "tenants"), "config.tenants[0].credentials.openai"},
+		{"literal Vault token", inConfig(lit, "control_plane", "credentials", "kms", "vault", "token"), "config.control_plane.credentials.kms.vault.token"},
+		{"literal local KEK", inConfig([]any{map[string]any{"id": "k1", "key": lit}}, "control_plane", "credentials", "kms", "local", "keys"),
+			"config.control_plane.credentials.kms.local.keys[0].key"},
+		// A storage URL may default to one without credentials, in no
+		// form (P16 review A26).
+		{"password in a DSN default's query", inConfig("${DSN:-postgres://db/switchyard?password="+sentinel+"}", "storage", "ledger", "dsn"), "config.storage.ledger.dsn"},
+		{"password in a key/value DSN default", inConfig("${DSN:-host=db password="+sentinel+"}", "storage", "ledger", "dsn"), "config.storage.ledger.dsn"},
+		{"sslpassword in a DSN default", inConfig("${DSN:-postgres://db/s?sslmode=verify-full&SSLPassword="+sentinel+"}", "storage", "ledger", "dsn"), "config.storage.ledger.dsn"},
+		{"sslkey in a DSN default", inConfig("${DSN:-postgres://db/s?sslkey=/k/"+sentinel+"}", "storage", "ledger", "dsn"), "config.storage.ledger.dsn"},
+		{"password in a Redis URL default", inConfig("${REDIS:-redis://redis:6379/0?password="+sentinel+"}", "storage", "redis", "cache_url"), "config.storage.redis.cache_url"},
 		// The whole value must be one reference, not a URL around one.
 		{"reference inside a URL", inConfig("redis://:"+sentinel+"@redis-state:6379/${REDIS_DB}", "storage", "redis", "state_url"), "config.storage.redis.state_url"},
 		{"password in the tracing endpoint", inConfig(map[string]any{
