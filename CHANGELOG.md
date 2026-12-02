@@ -4,7 +4,7 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
-## Unreleased
+## v0.9.0 (2026-12-02)
 
 Bring your own key: tenants pay their providers directly with their own
 API keys, sealed under a KMS, and manage them with tenant-scoped admin
