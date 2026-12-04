@@ -429,12 +429,35 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 		PropagateTrace: cfg.Telemetry.Tracing.Enabled && cfg.Telemetry.Tracing.PropagateUpstream,
 		Directory:      dir.holder.Load,
 		Credentials:    creds, CredentialRecheck: cfg.ControlPlane.Credentials.RecheckInterval.Std(),
+		Installation: dir.installation(),
 	})
 	if err != nil {
 		_ = a.closeStorage(context.Background())
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	a.gw = gw
+	dir.setOnData(func(prev, next *controlplane.Data, d *controlplane.Directory) {
+		// Tenant endpoints that went, or changed, lose their health
+		// state and pooled connections at once (DESIGN §17.3), and a
+		// tenant without a credential for a provider any more its
+		// concurrency handle (keyed by tenant and provider, so a
+		// credential replaced or created again keeps counting).
+		gw.PruneEndpoints(d)
+		if prev == nil {
+			return
+		}
+		active := make(map[[2]string]bool, len(next.Credentials))
+		for _, c := range next.Credentials {
+			if !c.Deleted() {
+				active[[2]string{c.TenantID, c.Provider}] = true
+			}
+		}
+		for _, c := range prev.Credentials {
+			if !active[[2]string{c.TenantID, c.Provider}] {
+				gw.ForgetCredentialLimit(c.TenantID, c.Provider)
+			}
+		}
+	})
 	if semanticEnabled(cfg) {
 		sc, dep, err := newSemanticCache(cfg, gw, st.cacheRedis, logger)
 		if err != nil {
@@ -483,6 +506,7 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 	srv.HandleAdminTenant("POST /admin/v1/cache/purge", gw.CachePurgeHandler())
 	dir.adminRoutes(srv, st.cp, controlplane.AdminOptions{
 		KMS: kms, Verify: gw.VerifyCredential, CredentialHealth: gw.CredentialStatus, Forget: creds.Forget,
+		Egress: gw.Egress(), VerifyEndpoint: gw.VerifyEndpoint,
 	})
 	total, lastSuccess, err := newReloadMetrics(registry)
 	if err != nil {

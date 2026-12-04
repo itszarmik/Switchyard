@@ -128,6 +128,16 @@ func (d *Deployment) CachesAtBreakpoints() bool {
 	return d.ProviderType == "anthropic" || d.ProviderType == "openai" && d.ForwardCacheControl
 }
 
+// TenantProviderPrefix starts the provider id of a tenant endpoint
+// (DESIGN §17.3), "~<tenant>.<endpoint>": no configured provider id can
+// contain "~", so a tenant endpoint never shares an id, a glob match on
+// a configured provider's name, health state or adapter with one.
+const TenantProviderPrefix = "~"
+
+// TenantOwned reports whether d is a tenant endpoint's deployment, which
+// exists only in its tenant's requests, not in the catalog.
+func (d *Deployment) TenantOwned() bool { return strings.HasPrefix(d.Provider, TenantProviderPrefix) }
+
 // LatencyHint is an operator's latency estimate. Zero values are unknown.
 type LatencyHint struct {
 	TTFT         time.Duration

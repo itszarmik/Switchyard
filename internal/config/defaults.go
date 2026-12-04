@@ -168,6 +168,7 @@ func applyDefaults(c *Config, explicit func(path string) bool) {
 	applyTracingDefaults(&c.Telemetry.Tracing, explicit)
 	setDefault(&c.ControlPlane.PollInterval, Duration(DefaultControlPlanePollInterval))
 	applyCredentialDefaults(c)
+	applyEndpointDefaults(c)
 }
 
 // applyPolicyDefaults fills substitution, routing_mode and on_unmet on every

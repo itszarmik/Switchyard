@@ -108,7 +108,7 @@ func (g *snapshot) Completions(ctx context.Context, ex Exchange) {
 
 // native reports whether d serves legacy completions natively.
 func (g *snapshot) native(d *catalog.Deployment) bool {
-	_, ok := g.adapters[d.Provider].(providers.Completer)
+	_, ok := g.adapterOf(d.Provider).(providers.Completer)
 	return ok && d.ProviderType == "openai" && d.Capabilities.Has(schema.CapCompletions)
 }
 
@@ -126,7 +126,11 @@ func (g *snapshot) completionStage(ex Exchange, rec *record, req *schema.Complet
 			return s
 		}
 		r, dropped := req.Without(dropFields(e.dropped)...)
-		adapter := g.adapters[d.Provider].(providers.Completer)
+		adapter, ok := g.entryAdapter(e).(providers.Completer)
+		if !ok {
+			// A tenant endpoint removed since native was checked.
+			adapter = goneCompleter{}
+		}
 		creq := &providers.CompletionRequest{
 			Completion: r, UpstreamModel: d.UpstreamModel, Header: ex.Header(),
 			NoStreamUsage: !d.Capabilities.Has(schema.CapStreamUsage),

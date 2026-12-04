@@ -98,6 +98,97 @@ type ControlPlane struct {
 	// declare theirs (tenants[].credentials). Changing it needs a
 	// restart.
 	Credentials Credentials `yaml:"credentials"`
+	// Endpoints configures tenant endpoints (DESIGN §17.3): the database
+	// tenants' own provider endpoints, managed through the admin API, and
+	// the egress policy every connection to one goes through. Changing it
+	// needs a restart.
+	Endpoints TenantEndpoints `yaml:"endpoints"`
+}
+
+// TenantEndpoints configures tenant endpoints (DESIGN §17.3): a database
+// tenant's own provider endpoint (its Azure OpenAI resource, a
+// self-hosted vLLM server) serving catalog models for that tenant only,
+// or tenant-only models. Every connection to one passes the egress
+// policy, checked at dial time on the address actually connected to.
+type TenantEndpoints struct {
+	// Enabled lets tenants create endpoints and routes to them. It needs
+	// control_plane.enabled. Default false.
+	Enabled bool `yaml:"enabled"`
+	// MaxPerTenant caps a tenant's endpoints. Default 10.
+	MaxPerTenant int `yaml:"max_per_tenant"`
+	// MaxModels caps the models of one endpoint. Default 20.
+	MaxModels int `yaml:"max_models"`
+	// MaxConcurrency is the default and the cap of an endpoint's
+	// max_concurrency, its in-flight requests per replica. Default:
+	// default 32, no cap.
+	MaxConcurrency ConcurrencyLimit `yaml:"max_concurrency"`
+	// MaxResponseBytes caps the bytes of one response from a tenant
+	// endpoint, a whole stream included (responses are never
+	// decompressed); a longer one fails as an upstream error. At least
+	// 1MiB. Default 64MiB.
+	MaxResponseBytes ByteSize `yaml:"max_response_bytes"`
+	// LoopID, when set, replaces the control plane's installation id as
+	// what the gateway's loop-protection hop id is derived from (the
+	// X-Switchyard-Hop header it sends to tenant endpoints, a stable hash,
+	// and refuses to receive back). Set distinct values where separately
+	// operated deployments share an installation id: a staging restored
+	// from a production backup, or regions sharing one control plane.
+	// Empty: derived from the installation id.
+	LoopID string `yaml:"loop_id"`
+	// Timeouts are an endpoint's default timeouts and the most it may set
+	// (each at most the operator's value). Defaults: connect 5s,
+	// first_token 30s, idle 60s, total 10m.
+	Timeouts ProviderTimeouts `yaml:"timeouts"`
+	// Egress is the policy that every connection to a tenant endpoint
+	// passes (requests, streams and verification).
+	Egress Egress `yaml:"egress"`
+}
+
+// ConcurrencyLimit is an operator's default and cap of a tenant-set
+// max_concurrency (in-flight requests per replica).
+type ConcurrencyLimit struct {
+	// Default applies when the tenant sets none; 0 means unlimited (up to
+	// Max).
+	Default int `yaml:"default"`
+	// Max is the most a tenant may set, and the limit of one that sets
+	// none when Default is 0; 0 means no cap.
+	Max int `yaml:"max"`
+}
+
+// Effective returns the limit in force for a tenant's value v (0 for
+// none): v, else Default, capped by Max; 0 is unlimited.
+func (l ConcurrencyLimit) Effective(v int) int {
+	if v <= 0 {
+		v = l.Default
+	}
+	if l.Max > 0 && (v <= 0 || v > l.Max) {
+		v = l.Max
+	}
+	return max(v, 0)
+}
+
+// Egress is the egress policy of tenant endpoints (DESIGN §17.3). A
+// connection is allowed only to an address outside the denied ranges (the
+// built-in ones: loopback, private, link-local and metadata, shared,
+// unique-local, multicast, reserved, documentation, benchmarking, and
+// IPv6 forms that embed a denied IPv4 address; plus DenyCIDRs), unless
+// AllowCIDRs opens a built-in range for it; on an allowed port; over
+// HTTPS unless AllowHTTP; and, with AllowHosts, to a host name it
+// matches.
+type Egress struct {
+	// AllowCIDRs open holes in the built-in denied ranges, such as a VPC
+	// range peered with tenants' networks. They never override DenyCIDRs.
+	AllowCIDRs []string `yaml:"allow_cidrs"`
+	// DenyCIDRs are denied in addition to the built-in ranges.
+	DenyCIDRs []string `yaml:"deny_cidrs"`
+	// AllowHosts, when set, restricts endpoints to host names matching one
+	// of these globs ("*.openai.azure.com"; "*" matches one label or more).
+	// Empty allows any public host.
+	AllowHosts []string `yaml:"allow_hosts"`
+	// AllowedPorts are the ports a tenant endpoint may use. Default [443].
+	AllowedPorts []int `yaml:"allowed_ports"`
+	// AllowHTTP allows plain http:// endpoints. Default false.
+	AllowHTTP bool `yaml:"allow_http"`
 }
 
 // Credentials configures tenant provider credentials (bring your own key,
@@ -117,6 +208,11 @@ type Credentials struct {
 	// or 403) stays out of routing before one request may try it again;
 	// replacing the credential ends it at once. Default 5m.
 	RecheckInterval Duration `yaml:"recheck_interval"`
+	// MaxConcurrency is the default and the cap of a database
+	// credential's max_concurrency: the most in-flight requests a replica
+	// sends with it. A saturated credential's deployments are ineligible
+	// for the request (credential_saturated), so routing moves on.
+	MaxConcurrency ConcurrencyLimit `yaml:"max_concurrency"`
 }
 
 // KMS selects and configures the key management service of tenant
@@ -864,6 +960,9 @@ type Policy struct {
 	// server-side tool (any tool but a function tool) is never hedged.
 	// Off unless enabled.
 	Hedging HedgingPolicy `yaml:"hedging"`
+	// TenantEndpoints is allow or deny: whether this policy's traffic may
+	// use its tenant's own endpoints (DESIGN §17.3). Default allow.
+	TenantEndpoints string `yaml:"tenant_endpoints"`
 }
 
 // HedgeDelayAuto is the hedging.delay that follows the primary

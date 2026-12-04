@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"switchyard/internal/apierror"
 	"switchyard/internal/budget"
 	"switchyard/internal/catalog"
 	"switchyard/internal/config"
@@ -233,6 +234,10 @@ var noTenant = &config.Tenant{}
 // usage event. A request without a Principal (the gateway used without
 // the auth middleware) is not checked.
 func (g *snapshot) knownCaller(ex Exchange, rec *record) bool {
+	if e := g.checkHops(ex); e != nil {
+		rec.respondError(ex, Info{}, e)
+		return false
+	}
 	if !rec.authenticated {
 		rec.caller = noTenant
 		return true
@@ -499,7 +504,7 @@ func (r *record) routeAttrs(attrs []slog.Attr) []slog.Attr {
 			}
 		}
 		if r.served && !r.dryRun {
-			r.g.metrics.routeDecisions.WithLabelValues(rt.eff.Profile, d.Model.ID, r.info.RouteReason).Inc()
+			r.g.metrics.routeDecisions.WithLabelValues(rt.eff.Profile, modelLabel(d), r.info.RouteReason).Inc()
 		}
 	}
 	if len(rt.full.Relaxed) > 0 {
@@ -569,3 +574,33 @@ func (r *record) estIn(m *catalog.Model) int64 {
 func ms(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)
 }
+
+// checkHops refuses a request that went through this gateway already, as a
+// tenant endpoint's request comes back to it (an endpoint whose base URL
+// is the gateway itself, or another gateway that routes back), or through
+// more than maxHops gateways: 508 loop_detected, before anything is routed
+// (P17 review C1). A gateway without a control plane (no hop id) checks
+// nothing; a request without HeaderHop costs one header lookup.
+func (g *snapshot) checkHops(ex Exchange) *Error {
+	if g.hop == "" {
+		return nil
+	}
+	vs := ex.Header().Values(HeaderHop)
+	if len(vs) == 0 {
+		return nil
+	}
+	n := 0
+	for _, v := range vs {
+		for hop := range strings.SplitSeq(v, ",") {
+			n++
+			if strings.TrimSpace(hop) == g.hop || n > maxHops {
+				return &Error{Status: http.StatusLoopDetected, Type: apierror.TypeInvalidRequest, Code: codeLoopDetected,
+					Message: "The request came back to this gateway through a tenant endpoint (or went through too many gateways); an endpoint must not point at the gateway itself."}
+			}
+		}
+	}
+	return nil
+}
+
+// codeLoopDetected is the error code of a request checkHops refuses.
+const codeLoopDetected = "loop_detected"

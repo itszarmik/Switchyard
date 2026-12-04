@@ -261,12 +261,20 @@ func cacheTarget(rt *routed) string {
 // the filters permit will do, except that auto in observe mode is served
 // by the baseline model. Health and budgets are not checked: a hit is
 // served whatever they say.
+//
+// A tenant endpoint's deployment (DESIGN §17.3) is looked up in the
+// request's own overlay: an entry from one that the tenant has deleted, or
+// that is another tenant's (which the cache's tenant scoping already
+// keeps apart), is a miss.
 func (g *snapshot) entryAllowed(rt *routed, e *cache.Entry) bool {
-	res, err := g.catalog.Resolve(e.Deployment)
-	if err != nil || !res.Pinned || len(res.Candidates) != 1 || res.Candidates[0].ID != e.Deployment {
-		return false
+	d := rt.ov.deployment(e.Deployment)
+	if d == nil {
+		res, err := g.catalog.Resolve(e.Deployment)
+		if err != nil || !res.Pinned || len(res.Candidates) != 1 || res.Candidates[0].ID != e.Deployment {
+			return false
+		}
+		d = res.Candidates[0]
 	}
-	d := res.Candidates[0]
 	if d.Model.Type != chatType || router.PolicyReason(&rt.eff, d) != "" {
 		return false
 	}

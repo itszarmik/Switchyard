@@ -62,6 +62,8 @@ JSON="Content-Type: application/json"
 | `GET`, `POST /admin/v1/tenants/{id}/credentials` | List and store a tenant's own provider keys ([bring your own key](#bring-your-own-key-credentials)) |
 | `GET`, `PUT`, `DELETE /admin/v1/tenants/{id}/credentials/{cred}` | Read, replace and delete a credential |
 | `POST /admin/v1/credentials/rewrap` | Move every credential's data key to the KMS's active key |
+| `GET`, `POST /admin/v1/tenants/{id}/endpoints` | List and create a tenant's own provider endpoints ([tenant endpoints](#tenant-endpoints)) |
+| `GET`, `PUT`, `DELETE /admin/v1/tenants/{id}/endpoints/{endpoint}` | Read, replace and delete an endpoint |
 | `GET`, `POST /admin/v1/tenants/{id}/admin-tokens` | List and create a tenant's admin tokens |
 | `DELETE /admin/v1/tenants/{id}/admin-tokens/{tok}` | Revoke a tenant admin token |
 
@@ -439,11 +441,22 @@ four characters (`hint`).
   "provider": "openai",
   "hint": "Xy7Q",
   "kms": {"backend": "vault", "key_id": "switchyard:v3"},
+  "max_concurrency": 0,
   "status": "active",
   "created_at": "…", "updated_at": "…", "deleted_at": null,
   "version": 57
 }
 ```
+
+`max_concurrency` is the most in-flight requests a replica sends with the
+key, 0 for the operator's default (`control_plane.credentials.max_concurrency`:
+its `default`, capped by its `max`; a larger value is `400 invalid_value`).
+A credential at its limit makes its deployments ineligible for the request
+(`credential_saturated`), so routing moves on; when nothing else can
+serve, the answer is `429 tenant_credential_saturated` with
+`Retry-After: 1`. The limit is kept per tenant and provider, so deleting a
+credential and creating another for the provider keeps counting the
+attempts in flight.
 
 `status` is `active` or `deleted`, or, as the serving replica's routing
 knows it, `rejected` (the provider refused the key, for every model with a
@@ -467,7 +480,10 @@ curl -s -H "$AUTH" -H "$JSON" "$ADMIN/admin/v1/tenants/acme/credentials?verify=t
 # {"object":"credential","id":"cred_…","provider":"openai","hint":"Xy7Q",…,"verified":true}
 ```
 
-`provider` is a provider id of the configuration; `id` is optional
+`provider` is a provider id of the configuration, or `endpoint:<id>` for
+one of the tenant's own endpoints whose `auth` sends a key (see Tenant
+endpoints: the credential is that endpoint's key, verified against the
+endpoint through the egress policy); `id` is optional
 (`cred_` and 20 hex digits by default). `api_key` is 16 to 4096 characters
 without whitespace (the hint is never most of the key). With `?verify=true`, the gateway first makes one cheap
 authenticated call to the provider with the key, through the provider's own
@@ -490,8 +506,9 @@ credential_not_found`.
 
 ### PUT /admin/v1/tenants/{id}/credentials/{cred}
 
-Replaces the key, `{"api_key":"…"}` (the only field), with `If-Match`
-optional and `?verify=true` as on create. The credential keeps its id and
+Replaces the key, `{"api_key":"…"}`, with `If-Match` optional and
+`?verify=true` as on create; `max_concurrency` may come with it.
+`{"max_concurrency":4}` alone replaces only the limit, with no KMS call. The credential keeps its id and
 provider and gets a new version: every replica decrypts the new key on its
 next use and never serves the old one again, and a rejection or cooldown of
 the old key ends.
@@ -557,10 +574,167 @@ counted `unchanged` with no KMS call.
 | 502 | `verification_unavailable` | `?verify=true` and the provider could not be reached |
 | 503 | `credentials_unavailable` | No KMS configured, or the KMS failed; nothing changed |
 
+## Tenant endpoints
+
+A database tenant's **endpoint** is a provider endpoint it runs or rents
+itself (its Azure OpenAI resource, a self-hosted vLLM server, a regional
+provider), which routes that tenant's requests and no one else's (DESIGN
+§17.3). It needs `control_plane.endpoints.enabled`; otherwise writes answer
+`404 endpoints_disabled`. A configuration tenant has none (`409
+read_only_source`: the operator declares its providers in the file).
+Tenant admin tokens manage their own tenant's endpoints (another tenant's
+are `404`), but cannot set `tags` (`403 forbidden_scope`; a replace by a
+tenant token keeps the operator's tags).
+
+```json
+{
+  "object": "endpoint",
+  "id": "azure-eu",
+  "tenant": "acme",
+  "wire": "openai",
+  "base_url": "https://acme-eu.openai.azure.com/openai/v1",
+  "auth": "api-key",
+  "timeouts": {"total": "2m0s"},
+  "max_concurrency": 16,
+  "tags": [],
+  "models": [
+    {"serves": "gpt-6", "upstream_model": "gpt-6-acme", "pricing": {"input": "0", "output": "0"}},
+    {"name": "acme-llama", "upstream_model": "meta/llama-4-70b", "pricing": {"input": "0.15", "output": "0.60"},
+     "capabilities": ["streaming", "tools"], "context_window": 128000}
+  ],
+  "provider": "~acme.azure-eu",
+  "credential_provider": "endpoint:azure-eu",
+  "status": "active",
+  "created_at": "…", "updated_at": "…", "deleted_at": null,
+  "version": 81
+}
+```
+
+- `wire` is `openai`, `anthropic` or `gemini`. `auth` is how the key is
+  sent: the wire's own header (`bearer` for openai, `x-api-key` for
+  anthropic, `x-goog-api-key` for gemini; the default), `bearer`,
+  `api-key` (Azure OpenAI), or `none` for a server without a key. The key
+  itself is a credential with `provider` `endpoint:<id>`; without one, an
+  endpoint whose auth sends a key is ineligible (`503
+  credential_unavailable` when nothing else can serve).
+- `base_url` must pass the egress policy's URL rules (DESIGN §17.3):
+  `https://` (unless the operator allows http), an allowed port (443 by
+  default), a public host name or address, no credentials, query or
+  fragment, and not `localhost`, a single-label name, an internal suffix
+  (`.internal`, `.local`, …) or a private, loopback, link-local or
+  metadata address in any spelling. A refusal is `400 egress_denied`, with
+  a reason category (`scheme`, `port`, `userinfo`, `host`, `literal_ip`,
+  `url`). The policy is checked again on every connection: a host that
+  later resolves into a denied range is refused at dial time, and the
+  tenant sees an unreachable endpoint.
+- Requests to the endpoint carry `X-Switchyard-Hop` (loop protection);
+  a request that comes back to the gateway through an endpoint is refused
+  with `508 loop_detected`. Responses are never decompressed and are cut
+  at `control_plane.endpoints.max_response_bytes` (64 MiB by default).
+- `timeouts` (`connect`, `first_token`, `idle`, `total`, Go durations) are
+  at most the operator's (`control_plane.endpoints.timeouts`), which are
+  also the defaults. `max_concurrency` is capped by
+  `control_plane.endpoints.max_concurrency.max`; 0 is the operator's
+  default (32 unless set). It also caps the endpoint's connections. A saturated endpoint's deployments are ineligible
+  (`credential_saturated`).
+- `models` lists 1 to `control_plane.endpoints.max_models` (default 20)
+  models. Each sets exactly one of `serves` (a catalog chat model, not an
+  alias: the endpoint becomes one more deployment of it for this tenant,
+  with its context and quality; `capabilities` may only narrow the
+  model's) and `name` (a model of the tenant's own, reachable by that name;
+  it may not be a catalog model, an alias or `auto…`: `409
+  model_name_conflict`). `upstream_model` is the name sent to the
+  endpoint. `pricing` (`input`, `output`, `cached_input`, `cache_write`,
+  decimal strings in USD per million tokens) is the tenant's; an unknown
+  price ranks last. A tenant-only `name` may not contain `/` (policy
+  globs over deployment ids would not match across it); `upstream_model`
+  may, except on the gemini wire, whose adapter puts it in the URL path:
+  there it may not contain `..` or a `/` other than a single leading
+  `models/`. A tenant's deployment is `<model>@~<tenant>.<endpoint>`
+  (`gpt-6@~acme.azure-eu`): a client may pin it, and explain shows it with
+  `"source": "tenant_endpoint"`.
+- A tenant has at most `control_plane.endpoints.max_per_tenant` (default
+  10) endpoints: `409 endpoint_limit`. Ids are never reused, deleted ones
+  included (`409 id_conflict`).
+
+### GET /admin/v1/tenants/{id}/endpoints
+
+The tenant's endpoints, paged like the other listings
+(`?include_revoked=true` adds the deleted ones).
+
+### POST /admin/v1/tenants/{id}/endpoints
+
+```sh
+curl -s -H "$AUTH" -H "$JSON" "$ADMIN/admin/v1/tenants/acme/endpoints?verify=true" -d '{
+  "id": "azure-eu", "wire": "openai", "auth": "api-key",
+  "base_url": "https://acme-eu.openai.azure.com/openai/v1",
+  "models": [{"serves": "gpt-6", "upstream_model": "gpt-6-acme", "pricing": {"input": "0", "output": "0"}}]}'
+curl -s -H "$AUTH" -H "$JSON" "$ADMIN/admin/v1/tenants/acme/credentials?verify=true" \
+  -d '{"provider":"endpoint:azure-eu","api_key":"…"}'
+```
+
+`id` is optional (`ep_` and 20 hex digits). With `?verify=true` the
+gateway lists the endpoint's models once, through the egress policy and
+without a key: an answer, even an authentication refusal, shows the
+endpoint is reachable (`"verified": true`); an endpoint that cannot be
+reached for any reason (DNS, the egress policy at dial time, TLS, a
+timeout) is `502 endpoint_unreachable`, with no detail, and nothing is
+stored. The key is verified with its credential's `?verify=true`. Both
+share the 5-a-minute verification limit.
+
+### GET /admin/v1/tenants/{id}/endpoints/{endpoint}
+
+One endpoint, with its `ETag`. `conflicts` lists the endpoint's
+tenant-only models whose names the operator has since given to a catalog
+model or alias, an alias to `auto` included (`"model x shadows catalog
+model or alias x"`): for the tenant, the name keeps meaning its own model,
+even while its endpoint cannot serve (the tenant gets the endpoint's
+error, not the operator's alias), unless the tenant's policy says
+`tenant_endpoints: deny`, which leaves its endpoints and their model names
+out of routing entirely. Operator policy rules keyed on a model name apply
+to a tenant's own model of that name too.
+
+### PUT /admin/v1/tenants/{id}/endpoints/{endpoint}
+
+Replaces the whole endpoint (every field but `id`), with `If-Match`
+optional (412 on a mismatch) and `?verify=true` as on create. Every
+replica builds a new adapter for it at its next request and starts its
+health afresh; its concurrency count carries over. A replace that moves
+the endpoint's base URL (scheme, host, port, path or query; not a mere
+change of spelling such as a trailing `/`), wire or auth mode
+deletes and destroys its credential in the same write: the answer says
+`"credential": "removed"`, and the key must be stored again (a stored key
+never follows an endpoint to a URL it was not stored for). A tenant token's
+replace keeps the operator's `tags` as the write finds them.
+
+### DELETE /admin/v1/tenants/{id}/endpoints/{endpoint}
+
+Deletes the endpoint (soft) and, in the same write, its credential, whose
+key material is destroyed. A credential for `endpoint:<id>` is checked
+against the endpoint inside its own write, so one created concurrently
+with the delete is refused (`400 invalid_value`, `provider`). Every replica drops its connections and health
+state as it syncs; the tenant's requests go back to the catalog's
+deployments, and its own models are unknown again.
+
+### Endpoint errors
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `egress_denied` | The `base_url` breaks the egress policy's rules |
+| 400 | `invalid_value`, `invalid_request` | A bad field, an unknown field, a served model that is not a catalog chat model, a widened capability |
+| 403 | `forbidden_scope` | A tenant admin token set `tags` |
+| 404 | `endpoint_not_found`, `endpoints_disabled` | No such endpoint for this tenant; endpoints are off |
+| 409 | `model_name_conflict` | A tenant-only model named like a catalog model, an alias or `auto…` |
+| 409 | `endpoint_limit`, `id_conflict` | `max_per_tenant` reached; an id used before |
+| 409 | `read_only_source` | A configuration tenant |
+| 412 | `precondition_failed` | `If-Match` names another version |
+| 429 | `verify_rate_limited` | More than 5 verifications a minute for the tenant |
+| 502 | `endpoint_unreachable` | `?verify=true` and the endpoint could not be reached |
+
 ## Tenant admin tokens
 
 A **tenant admin token** (`sya_` and 43 characters) lets a tenant manage its
-own keys and credentials without the operator's admin token. Only the
+own keys, credentials and endpoints without the operator's admin token. Only the
 operator creates one; its value is in the create answer only, and the
 database keeps its SHA-256 hash and last four characters.
 
@@ -591,6 +765,7 @@ routes take a tenant token, and only for its own tenant.
 | `GET`, `POST /admin/v1/tenants/{id}/keys` | its own tenant's keys; a key it creates may set `id`, `hash` and `expires_at`, not `tags`, `policy` or `rate_limit` (`403 forbidden_scope`, naming the field) |
 | `GET`, `PATCH`, `DELETE /admin/v1/keys/{id}`, `POST …/rotate` | its own tenant's keys; a patch may set `expires_at` only |
 | `GET`, `POST`, `PUT`, `DELETE …/credentials` | its own tenant's credentials |
+| `GET`, `POST`, `PUT`, `DELETE …/endpoints` | its own tenant's endpoints, without `tags` (`403 forbidden_scope`) |
 | `GET …/admin-tokens`, `DELETE …/admin-tokens/{tok}` | its own tenant's tokens (it may revoke itself) |
 | `GET /admin/v1/usage` | its own tenant's report (`?tenant=` may be omitted) |
 | `POST /admin/v1/cache/purge` | its own tenant's cache (`tenant` may be omitted) |
@@ -693,7 +868,8 @@ slightly different instants on different replicas. Keep the clocks in sync
 | `switchyard_kms_request_duration_seconds{backend,op}` | Their duration |
 | `switchyard_credential_resolutions_total{result}` | Credentials looked up for requests: `hit`, `decrypted`, `stale` (served past the TTL while the KMS fails), `failed`, `negative` |
 | `switchyard_credential_cache_entries` | Decrypted credentials the replica holds |
-| `switchyard_credential_ineligible_total{provider,reason}` | Providers left out of a request for its tenant's credential: `credential_unavailable`, `credential_rejected`, `credential_rate_limited`, `byok_required` |
+| `switchyard_credential_ineligible_total{provider,reason}` | Providers left out of a request for its tenant's credential: `credential_unavailable`, `credential_rejected`, `credential_rate_limited`, `credential_saturated`, `byok_required`; a tenant endpoint's `provider` is `tenant_endpoint` |
+| `switchyard_egress_denied_total{reason}` | Tenant endpoint URLs and connections the egress policy refused: `scheme`, `port`, `userinfo`, `host`, `literal_ip`, `url` (URL rules, at create time or when an endpoint is loaded), `address` (a dialed or resolved address in a denied range), `resolve` (no address), `redirect` |
 | `switchyard_credential_attempts_total{provider,credential,outcome}` | Upstream attempts whose provider refused (`auth`) or rate-limited (`rate_limited`) the key they were made with, or answered 404 to a tenant's key (`not_found`, a model its organization may not use); `credential` is `operator` (the operator's key) or `tenant` (a tenant's own key), never a tenant or credential id |
 | `switchyard_upstream_requests_total{provider,model,outcome,credential}` | Every upstream attempt by outcome; `credential` as above, so a tenant key's `auth` and `rate_limited` can be told from the provider's own failures |
 

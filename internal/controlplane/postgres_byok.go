@@ -13,8 +13,8 @@ import (
 // credentialColumns and adminTokenColumns are the columns
 // scanCredential and scanAdminToken read, in order.
 const (
-	credentialColumns = "id, tenant_id, provider, hint, format, nonce, ciphertext, wrapped_dek, kms_backend, kms_key_id, created_at, updated_at, deleted_at, version" //nolint:gosec // G101: a column list, not a credential
-	adminTokenColumns = "id, tenant_id, hash, hint, expires_at, created_at, updated_at, revoked_at, version"                                                          //nolint:gosec // G101: a column list, not a credential
+	credentialColumns = "id, tenant_id, provider, hint, max_concurrency, format, nonce, ciphertext, wrapped_dek, kms_backend, kms_key_id, created_at, updated_at, deleted_at, version" //nolint:gosec // G101: a column list, not a credential
+	adminTokenColumns = "id, tenant_id, hash, hint, expires_at, created_at, updated_at, revoked_at, version"                                                                           //nolint:gosec // G101: a column list, not a credential
 )
 
 // scanCredential reads credentialColumns.
@@ -24,11 +24,13 @@ func scanCredential(r row) (Credential, error) {
 		format  int16
 		deleted *time.Time
 	)
-	if err := r.Scan(&c.ID, &c.TenantID, &c.Provider, &c.Hint, &format, &c.Sealed.Nonce, &c.Sealed.Ciphertext, &c.Sealed.WrappedDEK,
+	var maxConc int32
+	if err := r.Scan(&c.ID, &c.TenantID, &c.Provider, &c.Hint, &maxConc, &format, &c.Sealed.Nonce, &c.Sealed.Ciphertext, &c.Sealed.WrappedDEK,
 		&c.Sealed.Backend, &c.Sealed.KeyID, &c.CreatedAt, &c.UpdatedAt, &deleted, &c.Version); err != nil {
 		return Credential{}, err
 	}
 	c.Sealed.Format = int(format)
+	c.MaxConcurrency = int(maxConc)
 	if deleted != nil {
 		c.DeletedAt = deleted.UTC()
 	}
@@ -130,12 +132,15 @@ func (s *PostgresStore) CreateCredential(ctx context.Context, c Credential) (Cre
 		if err := activeTenantTx(ctx, tx, c.TenantID); err != nil {
 			return err
 		}
+		if err := keyableEndpointTx(ctx, tx, c.TenantID, c.Provider); err != nil {
+			return err
+		}
 		var err error
 		out, err = scanCredential(tx.QueryRow(ctx, `INSERT INTO cp_credentials
-(id, tenant_id, provider, hint, format, nonce, ciphertext, wrapped_dek, kms_backend, kms_key_id, version)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING `+credentialColumns,
+(id, tenant_id, provider, hint, max_concurrency, format, nonce, ciphertext, wrapped_dek, kms_backend, kms_key_id, version)
+VALUES ($1, $2, $3, $4, $12, $5, $6, $7, $8, $9, $10, $11) RETURNING `+credentialColumns,
 			c.ID, c.TenantID, c.Provider, c.Hint, c.Sealed.Format, c.Sealed.Nonce, c.Sealed.Ciphertext, c.Sealed.WrappedDEK,
-			c.Sealed.Backend, c.Sealed.KeyID, v))
+			c.Sealed.Backend, c.Sealed.KeyID, v, c.MaxConcurrency))
 		if err != nil {
 			return dbErr("create the credential", err)
 		}
@@ -157,14 +162,18 @@ func (s *PostgresStore) UpdateCredential(ctx context.Context, tenantID, id strin
 		case cur.Deleted():
 			return ErrDeleted
 		}
+		if err := keyableEndpointTx(ctx, tx, tenantID, cur.Provider); err != nil {
+			return err
+		}
 		next := cloneCredential(cur)
 		if err := update(&next); err != nil {
 			return err
 		}
 		sl := next.Sealed
 		out, err = scanCredential(tx.QueryRow(ctx, `UPDATE cp_credentials SET hint = $2, format = $3, nonce = $4, ciphertext = $5,
-wrapped_dek = $6, kms_backend = $7, kms_key_id = $8, updated_at = now(), version = $9 WHERE tenant_id = $10 AND id = $1 RETURNING `+credentialColumns,
-			id, next.Hint, sl.Format, sl.Nonce, sl.Ciphertext, sl.WrappedDEK, sl.Backend, sl.KeyID, v, tenantID))
+wrapped_dek = $6, kms_backend = $7, kms_key_id = $8, max_concurrency = $11, updated_at = now(), version = $9
+WHERE tenant_id = $10 AND id = $1 RETURNING `+credentialColumns,
+			id, next.Hint, sl.Format, sl.Nonce, sl.Ciphertext, sl.WrappedDEK, sl.Backend, sl.KeyID, v, tenantID, next.MaxConcurrency))
 		if err != nil {
 			return dbErr("update the credential", err)
 		}

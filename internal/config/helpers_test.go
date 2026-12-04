@@ -203,3 +203,16 @@ func defaultCredentials() Credentials {
 		},
 	}
 }
+
+// defaultEndpoints is control_plane.endpoints with its defaults applied.
+func defaultEndpoints() TenantEndpoints {
+	return TenantEndpoints{
+		MaxPerTenant: DefaultEndpointsPerTenant, MaxModels: DefaultEndpointModels,
+		MaxConcurrency: ConcurrencyLimit{Default: DefaultEndpointConcurrency}, MaxResponseBytes: DefaultEndpointResponseBytes,
+		Timeouts: ProviderTimeouts{
+			Connect: Duration(defaultConnectTimeout), FirstToken: Duration(defaultFirstTokenTimeout),
+			Idle: Duration(defaultIdleChunkTimeout), Total: Duration(defaultTotalTimeout),
+		},
+		Egress: Egress{AllowedPorts: []int{443}},
+	}
+}

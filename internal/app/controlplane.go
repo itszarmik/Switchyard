@@ -80,6 +80,28 @@ type directory struct {
 	// regression drops everything, and its sweeper runs until stop.
 	creds     *byoksecrets.CredentialResolver
 	stopSweep context.CancelFunc
+	// onData, when set, is told of each new directory once it is in
+	// force: after a sync's change (prev the data before it) and after a
+	// reload (prev nil, next the data in force), so that the gateway
+	// forgets the tenant endpoints and credential limits that went.
+	onData func(prev, next *controlplane.Data, dir *controlplane.Directory)
+}
+
+// installation returns the control plane's installation id, or "" with it
+// off.
+func (d *directory) installation() string {
+	if d.syncer == nil {
+		return ""
+	}
+	return d.syncer.Installation()
+}
+
+// setOnData sets the hook setData and setConfig call after each change of
+// the directory (see directory.onData).
+func (d *directory) setOnData(f func(prev, next *controlplane.Data, dir *controlplane.Directory)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onData = f
 }
 
 // useCredentials ties the resolver of tenant credentials to the
@@ -151,6 +173,11 @@ func (d *directory) setConfig(cfg *config.Config) {
 	if d.syncer != nil {
 		d.syncer.SetPollInterval(cfg.ControlPlane.PollInterval.Std())
 	}
+	if d.onData != nil {
+		// A reload can drop database tenants (a configuration tenant now
+		// shadows one), and with them their endpoints (P17 review C5).
+		d.onData(nil, d.data, d.holder.Load())
+	}
 }
 
 // setData puts the directory of the configuration in force and data in
@@ -164,6 +191,9 @@ func (d *directory) setData(data *controlplane.Data) {
 	// Forget can still pick a forgotten credential (P16 review A30).
 	d.holder.Store(d.build(d.holder.Load()))
 	d.forgetChanged(prev, data)
+	if d.onData != nil {
+		d.onData(prev, data, d.holder.Load())
+	}
 }
 
 // start starts the control plane's Syncer on cp, when the control plane

@@ -762,3 +762,37 @@ func TestCommitAndFinish(t *testing.T) {
 		}
 	})
 }
+
+// TestReleaseNeverBelowZero (P17 review round 3): a Release with nothing
+// in flight is ignored and counted, so it never lifts the limit; an
+// OnIdle callback runs once, and DisarmIdle cancels it.
+func TestReleaseNeverBelowZero(t *testing.T) {
+	tr := New(Options{})
+	p := tr.DetachedProvider("x", 1)
+	p.Release()
+	if p.InFlight() != 0 || p.OverReleased() != 1 {
+		t.Fatalf("in flight %d, over-released %d", p.InFlight(), p.OverReleased())
+	}
+	if !p.Acquire() || p.Acquire() {
+		t.Fatal("the limit of 1 does not hold after a stray Release")
+	}
+	runs := 0
+	p.OnIdle(func() { runs++ })
+	p.Release()
+	if !p.Acquire() {
+		t.Fatal("acquire")
+	}
+	p.Release()
+	if runs != 1 {
+		t.Errorf("OnIdle ran %d times, want once", runs)
+	}
+	if !p.Acquire() {
+		t.Fatal("acquire")
+	}
+	p.OnIdle(func() { runs++ })
+	p.DisarmIdle()
+	p.Release()
+	if runs != 1 {
+		t.Errorf("a disarmed OnIdle ran")
+	}
+}

@@ -369,7 +369,7 @@ func (g *snapshot) affinityFailed(ctx context.Context, msg string, err error) {
 func (g *snapshot) breakpointCounter(provider string) func(source string, n int) {
 	return func(source string, n int) {
 		if n > 0 {
-			g.metrics.breakpoints.WithLabelValues(provider, source).Add(float64(n))
+			g.metrics.breakpoints.WithLabelValues(providerLabel(provider), source).Add(float64(n))
 		}
 	}
 }

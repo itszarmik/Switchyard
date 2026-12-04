@@ -45,7 +45,10 @@ func (a *Adapter) VerifyKey(ctx context.Context, apiKey string) error {
 	h := req.Header
 	h.Set("Accept", "application/json")
 	h.Set("User-Agent", a.userAgent)
-	h.Set("Authorization", "Bearer "+apiKey)
+	if apiKey != "" && a.authHeader != "" {
+		h.Set(a.authHeader, a.authPrefix+apiKey)
+	}
+	providers.AddHeader(h, a.header)
 	resp, err := a.client.Do(req)
 	if err != nil {
 		kind := providers.KindTransport

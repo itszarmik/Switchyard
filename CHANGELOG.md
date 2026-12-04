@@ -4,6 +4,122 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
+## Unreleased
+
+Tenant endpoints: tenants route to provider endpoints they run or rent
+themselves, behind an egress policy that makes server-side request forgery
+impossible by construction; and per-credential concurrency limits.
+
+### Tenant endpoints (P17)
+
+- Database tenants manage their own endpoints through the admin API
+  (`/admin/v1/tenants/{id}/endpoints`: list, create, get, replace, delete,
+  with ETags, strict decoding, audit lines and `?verify=true`), available
+  to tenant admin tokens for their own tenant (`tags` are the operator's).
+  An endpoint has a wire (`openai`, `anthropic`, `gemini`), a base URL, an
+  auth mode (the wire's own header, `bearer`, `api-key` for Azure, or
+  `none`), timeouts within the operator's, a `max_concurrency` and up to
+  20 models, each serving a catalog model for that tenant only (`serves`)
+  or a tenant-only model with its own name. Its key is a credential with
+  provider `endpoint:<id>`, deleted and shredded with the endpoint.
+  Migration 0008 adds `cp_endpoints` and `cp_credentials.max_concurrency`.
+- A tenant endpoint is one more candidate for its tenant only (provider
+  `~<tenant>.<endpoint>`, deployment `<model>@~<tenant>.<endpoint>`):
+  cost-aware routing (a self-hosted endpoint priced at 0 wins), health,
+  failover to the catalog's deployments, hedging, explain (`"source":
+  "tenant_endpoint"`). It has its own breaker, cooldown and concurrency
+  handle, forgotten when it is deleted. Shadow sampling, the judge, the
+  semantic cache's embedder, savings baselines and observe mode never use
+  it. A policy's `tenant_endpoints: deny` excludes tenants' endpoints.
+- `control_plane.endpoints` (off by default; restart-only): `enabled`,
+  `max_per_tenant` (10), `max_models` (20), `max_concurrency`, `timeouts`
+  and the `egress` policy.
+- The egress policy (`internal/egress`) checks every connection to a
+  tenant endpoint on the address actually dialed: loopback, private,
+  shared, link-local (cloud metadata), unique-local, multicast, reserved,
+  documentation and benchmarking ranges, NAT64 and IPv4-compatible
+  addresses, and 6to4, Teredo and IPv4-mapped forms of denied addresses
+  are refused, as are proxies from the environment, redirects, plain HTTP
+  and ports other than 443, unless the operator opens them (`allow_cidrs`,
+  `allow_http`, `allowed_ports`); `deny_cidrs` and `allow_hosts` narrow it.
+  The same rules check a URL at create time (400 `egress_denied`); a
+  refusal at resolution or dial time looks like an unreachable host.
+  `switchyard_egress_denied_total{reason}` counts refusals, and the
+  `SwitchyardEgressDenied` alert fires on dial-time ones.
+- Metrics never carry tenant-chosen strings: tenant endpoints are labeled
+  `provider="tenant_endpoint"`, `deployment="tenant_endpoint"` and
+  `model="tenant_model"` (or the served catalog model).
+
+### Per-credential concurrency (P17)
+
+- A database credential may set `max_concurrency` (create, or
+  `PUT …/credentials/{cred}` with `{"max_concurrency":n}` alone), bounded
+  by `control_plane.credentials.max_concurrency` (`default`, `max`). A
+  saturated credential or endpoint makes its deployments ineligible
+  (`credential_saturated`); when nothing else can serve, the answer is
+  `429 tenant_credential_saturated` with `Retry-After: 1`.
+
+### Hardening (P17 review)
+
+Three rounds of adversarial review; every finding is a regression test.
+
+- Egress: cloud metadata and credential services (169.254.0.0/16,
+  fe80::/10, `fd00:ec2::/64`, `fd20:ce::254`, 100.100.100.200,
+  192.0.0.192, Azure's WireServer 168.63.129.16) are denied whatever
+  `allow_cidrs` opens, including when embedded in IPv6. `allow_cidrs` may
+  be no broader than /8 (IPv4) or /32 (IPv6), and each list takes at most
+  64 entries. IPv6 is allowed only inside global unicast. NAT64 (every RFC
+  6052 layout, the local-use prefix denied by default), SIIT and ISATAP
+  forms are decoded and checked. Names are resolved fully qualified (no
+  search domains), with one connect deadline for the lookup and every
+  address.
+- Tenant endpoint responses: no compression, and a per-response cap
+  (`control_plane.endpoints.max_response_bytes`, 64 MiB) that covers
+  streams. Connections are capped at the endpoint's concurrency limit,
+  which defaults to 32. Refusals are logged at INFO with tenant and
+  endpoint, rate-limited per endpoint, and `SwitchyardEgressDenied` fires
+  on denied destinations only.
+- Keys stay with their destination. Any change of an endpoint's base URL
+  (path and query included), wire or auth mode deletes and shreds its
+  stored key in the same write (`"credential": "removed"`). A credential
+  for `endpoint:<id>` is checked against the endpoint inside its own
+  write. On the gemini wire, `upstream_model` may not contain `..` or a
+  `/` beyond a leading `models/`.
+- Endpoint verification (`?verify=true`) uses a throwaway adapter and
+  never touches live endpoints' state.
+- Loop protection: requests to tenant endpoints carry `X-Switchyard-Hop`,
+  and a request that comes back is refused with 508 `loop_detected`. Set
+  `control_plane.endpoints.loop_id` on deployments that share an
+  installation id. No trace context is sent to tenant endpoints.
+- Concurrency counts survive endpoint replaces and credential
+  re-creation, and a stray release never takes a count below zero. When
+  any candidate was excluded for saturation, the answer is 429.
+- Names: tenant-only model names may not contain `/`, and policy globs
+  match every deployment id with `path.Match`, so `*@~*` matches every
+  tenant-only deployment. A tenant's own model keeps its name when the
+  operator later adds a catalog model or alias with it (listed under
+  `conflicts`). Under `tenant_endpoints: deny` a tenant's endpoints are
+  out of routing entirely. `/v1/models` lists the caller's own tenant-only
+  models, and only when its policy allows them.
+- Requests served by tenant endpoints record no savings.
+- `tenant_endpoint`, `tenant_model` and `tenant_credential` are reserved
+  provider and model ids.
+
+### Upgrade notes
+
+- Tenant endpoints are off until `control_plane.endpoints.enabled: true`
+  (restart-only). With it off, nothing routes differently.
+- New alert `SwitchyardEgressDenied` in the Helm chart's alert rules and
+  `deploy/`: reload Prometheus rules after upgrading.
+- Migration 0008 runs at startup (adds a table and a column with a
+  default: no rewrite of existing rows).
+- A provider or model with id `tenant_endpoint`, `tenant_model` or
+  `tenant_credential` no longer validates: rename it.
+- New label values only: `switchyard_credential_ineligible_total` gains
+  `reason="credential_saturated"`, and tenant endpoints appear as
+  `tenant_endpoint`/`tenant_model` in the upstream, cost, token and
+  breaker metrics.
+
 ## v0.9.0 (2026-12-02)
 
 Bring your own key: tenants pay their providers directly with their own

@@ -195,6 +195,20 @@ groups:
           description: "The trace exporter could not deliver spans to the collector (telemetry.tracing.endpoint), or its queue was full. Requests are unaffected; traces are incomplete."
           runbook_url: "https://github.com/itszarmik/Switchyard/blob/main/docs/runbook.md#trace-spans-dropped"
 
+      # A tenant endpoint resolved to an address the egress policy denies
+      # (a private, loopback or metadata range): a misconfigured endpoint,
+      # or a tenant probing the operator's network. The connection was
+      # refused. Redirects, which a tenant's server sends at will, are not
+      # a denied destination and do not page.
+      - alert: SwitchyardEgressDenied
+        expr: sum(increase(switchyard_egress_denied_total{reason="address"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanize }} tenant endpoint connections refused by the egress policy in 15 minutes"
+          description: "A tenant endpoint's host resolved to a denied address. The gateway refused the connection; the tenant's requests fall back or fail as if the endpoint were down. The gateway's INFO log lines of the refusals name the tenant, the endpoint and the host."
+          runbook_url: "https://github.com/itszarmik/Switchyard/blob/main/docs/runbook.md#egress-denials"
+
       - alert: SwitchyardDown
         expr: up{job="switchyard"} == 0
         for: 2m

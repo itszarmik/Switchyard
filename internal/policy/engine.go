@@ -57,6 +57,8 @@ type compiled struct {
 	promptCache config.PromptCachePolicy
 	// hedging is the policy's hedging block with defaults applied.
 	hedging config.HedgingPolicy
+	// noTenantEndpoints is tenant_endpoints: deny.
+	noTenantEndpoints bool
 	// governance and quality are the policy's rules of each layer, in
 	// order (see config.IsQualityRule).
 	governance, quality []rule
@@ -160,6 +162,8 @@ func (e *Engine) compile(p *config.Policy) (*compiled, error) {
 		cache:           config.CachePolicyWithDefaults(p.Cache),
 		promptCache:     config.PromptCachePolicyWithDefaults(p.PromptCache),
 		hedging:         config.HedgingPolicyWithDefaults(p.Hedging),
+		// noTenantEndpoints is tenant_endpoints: deny; allow is the default.
+		noTenantEndpoints: p.TenantEndpoints == config.TenantEndpointsDeny,
 	}
 	if p.Substitution.Mode == "" && p.Substitution.MaxQualityDrop == 0 {
 		// Not loaded through config.Load, which always sets the mode.
@@ -241,6 +245,15 @@ func (e *Engine) SelectableProfiles(tenant config.Tenant, keyID string) ([]strin
 		return nil, nil
 	}
 	return e.allowed(pol), nil
+}
+
+// TenantEndpointsAllowed reports whether the base policy of the key keyID
+// of tenant lets its traffic use the tenant's own endpoints
+// (tenant_endpoints, which rules do not change); false when the policy
+// cannot be resolved.
+func (e *Engine) TenantEndpointsAllowed(tenant config.Tenant, keyID string) bool {
+	pol, err := e.base(tenant, keyID)
+	return err == nil && !pol.noTenantEndpoints
 }
 
 // allowed returns the profiles callers may select under pol, sorted.
@@ -397,6 +410,7 @@ func (e *Engine) resolve(tenant config.Tenant, keyID string, r Request, soft str
 		Cache:                 pol.cache,
 		PromptCache:           pol.promptCache,
 		Hedging:               pol.hedging,
+		NoTenantEndpoints:     pol.noTenantEndpoints,
 	}
 	if gov != nil {
 		applyOverride(&eff, gov)

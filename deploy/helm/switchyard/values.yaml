@@ -248,7 +248,11 @@ networkPolicy:
   # Egress rules (NetworkPolicyEgressRule entries). Empty leaves egress
   # unrestricted, because the providers are on the internet. When set, the
   # pods may reach only DNS (port 53) and these rules: include Redis,
-  # Postgres, every provider and the tracing endpoint.
+  # Postgres, every provider and the tracing endpoint, and, with tenant
+  # endpoints on (config.control_plane.endpoints), the hosts tenants may
+  # use. The gateway's own egress policy
+  # (config.control_plane.endpoints.egress) checks every connection to a
+  # tenant endpoint whatever these rules allow; they are a second layer.
   egress: []
 
 tests:

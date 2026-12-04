@@ -19,6 +19,7 @@ import (
 	"switchyard/internal/apierror"
 	"switchyard/internal/auth"
 	"switchyard/internal/config"
+	"switchyard/internal/egress"
 	"switchyard/internal/reqctx"
 	"switchyard/internal/secrets"
 	"switchyard/internal/server"
@@ -127,6 +128,14 @@ type AdminOptions struct {
 	// Forget, when set, drops a deleted credential's plaintext from this
 	// replica's cache at once (the others drop it as they sync).
 	Forget func(tenant, id string)
+	// Egress is the egress policy of tenant endpoints (DESIGN §17.3),
+	// whose URL rules a stored endpoint's base_url must pass; nil, with
+	// control_plane.endpoints off, refuses endpoint writes.
+	Egress *egress.Policy
+	// VerifyEndpoint, when set, calls an endpoint's model list through
+	// the egress policy, with apiKey ("" for none), for ?verify=true on
+	// an endpoint or on its credential.
+	VerifyEndpoint func(ctx context.Context, ep *Endpoint, apiKey string) error
 }
 
 // Admin serves the control plane's admin API.
@@ -177,6 +186,11 @@ func (a *Admin) Routes() []Route {
 		{"PUT /admin/v1/tenants/{id}/credentials/{cred}", h(a.replaceCredential), tenant},
 		{"DELETE /admin/v1/tenants/{id}/credentials/{cred}", h(a.deleteCredential), tenant},
 		{"POST /admin/v1/credentials/rewrap", h(a.rewrapCredentials), false},
+		{"GET /admin/v1/tenants/{id}/endpoints", h(a.listEndpoints), tenant},
+		{"POST /admin/v1/tenants/{id}/endpoints", h(a.createEndpoint), tenant},
+		{"GET /admin/v1/tenants/{id}/endpoints/{endpoint}", h(a.getEndpoint), tenant},
+		{"PUT /admin/v1/tenants/{id}/endpoints/{endpoint}", h(a.replaceEndpoint), tenant},
+		{"DELETE /admin/v1/tenants/{id}/endpoints/{endpoint}", h(a.deleteEndpoint), tenant},
 		{"GET /admin/v1/tenants/{id}/admin-tokens", h(a.listAdminTokens), tenant},
 		{"POST /admin/v1/tenants/{id}/admin-tokens", h(a.createAdminToken), false},
 		{"DELETE /admin/v1/tenants/{id}/admin-tokens/{tok}", h(a.revokeAdminToken), tenant},

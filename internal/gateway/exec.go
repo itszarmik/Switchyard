@@ -228,7 +228,7 @@ func (g *snapshot) execute(ctx context.Context, ex Exchange, rec *record, stage 
 				if !ok || !e.health.CanRetry() || !g.sleep(ctx, rec, wait) || !e.health.TryRetry() {
 					break
 				}
-				g.metrics.retries.WithLabelValues(e.d.ID, providers.Outcome(st.lastErr)).Inc()
+				g.metrics.retries.WithLabelValues(deploymentLabel(e.d), providers.Outcome(st.lastErr)).Inc()
 			}
 			if ctx.Err() != nil {
 				g.answerFailure(ctx, ex, rec, failureState{})
@@ -238,18 +238,18 @@ func (g *snapshot) execute(ctx context.Context, ex Exchange, rec *record, stage 
 				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
 				break
 			}
-			if !e.prov.Acquire() {
-				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: "provider at max_concurrency " + strconv.Itoa(e.prov.Max())})
+			if reason := e.acquire(); reason != "" {
+				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
 				break
 			}
 			adm, reason := e.health.AdmitFor(retry, rec.byok.usesTenantKey(e.d))
 			if reason != "" {
-				e.prov.Release()
+				e.release()
 				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
 				break
 			}
 			if reason := rec.byok.claim(e.d); reason != "" {
-				e.prov.Release()
+				e.release()
 				e.health.Done(adm, health.Result{Kind: providers.KindCanceled})
 				st.skipped = append(st.skipped, catalog.Exclusion{Deployment: e.d.ID, Reason: reason})
 				break
@@ -317,7 +317,7 @@ func (st *execState) failureState() failureState {
 func (g *snapshot) beginAttempt(rec *record, e *planEntry, st *execState) {
 	if st.last != nil && st.last != e {
 		kind := providers.Outcome(st.lastErr)
-		g.metrics.fallbacks.WithLabelValues(st.last.d.ID, e.d.ID, kind).Inc()
+		g.metrics.fallbacks.WithLabelValues(deploymentLabel(st.last.d), deploymentLabel(e.d), kind).Inc()
 		if rec.fallbackReason == "" {
 			rec.fallbackReason = kind
 		}
@@ -540,7 +540,7 @@ func (g *snapshot) runAttempt(ctx context.Context, ex Exchange, rec *record, sta
 	ended := false
 	defer func() {
 		if !ended {
-			e.prov.Release()
+			e.release()
 			rec.reportHealth(health.Result{Kind: providers.KindCanceled})
 			span.End()
 		}
@@ -550,7 +550,7 @@ func (g *snapshot) runAttempt(ctx context.Context, ex Exchange, rec *record, sta
 	a := g.try(sentTrace(ctx, &sent), ex, rec, stage, e, info)
 	dur := time.Since(start)
 	ended = true
-	e.prov.Release()
+	e.release()
 	if !rec.served && sent.Load() && rec.noteBilled(e.d, a) {
 		rec.sentPlain = true
 		rec.sentPlainEst = max(rec.sentPlainEst, g.estimate(rec, e.d))
@@ -701,10 +701,10 @@ func (g *snapshot) recordAttempt(ctx context.Context, rec *record, e *planEntry,
 	}
 	m := g.metrics
 	d := e.d
-	m.upstreamRequests.WithLabelValues(d.Provider, d.Model.ID, outcome, rec.byok.keyLabel(d.Provider)).Inc()
-	m.upstreamDuration.WithLabelValues(d.Provider, d.Model.ID).Observe(dur.Seconds())
+	m.upstreamRequests.WithLabelValues(providerLabel(d.Provider), modelLabel(d), outcome, rec.byok.keyLabel(d.Provider)).Inc()
+	m.upstreamDuration.WithLabelValues(providerLabel(d.Provider), modelLabel(d)).Observe(dur.Seconds())
 	if a.kind == "" && a.ttft > 0 {
-		m.upstreamTTFT.WithLabelValues(d.Provider, d.Model.ID).Observe(a.ttft.Seconds())
+		m.upstreamTTFT.WithLabelValues(providerLabel(d.Provider), modelLabel(d)).Observe(a.ttft.Seconds())
 	}
 	rec.addChain(d.ID, outcome+mark)
 }

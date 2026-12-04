@@ -68,6 +68,7 @@ func (st *Staged) Adapter(provider string) providers.Adapter { return st.s.Adapt
 func (st *Staged) Commit() {
 	st.s.batch.Apply()
 	old := st.g.cur.Swap(st.s)
+	st.g.endpoints.dropStale(st.s)
 	if old == nil {
 		return
 	}

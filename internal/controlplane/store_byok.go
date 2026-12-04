@@ -82,6 +82,9 @@ func (m *MemoryStore) CreateCredential(_ context.Context, c Credential) (Credent
 	if err := m.activeTenant(c.TenantID); err != nil {
 		return Credential{}, err
 	}
+	if err := m.keyableEndpoint(c.TenantID, c.Provider); err != nil {
+		return Credential{}, err
+	}
 	if _, dup := m.creds[[2]string{c.TenantID, c.ID}]; dup {
 		return Credential{}, ErrDuplicateID
 	}
@@ -113,6 +116,9 @@ func (m *MemoryStore) UpdateCredential(_ context.Context, tenantID, id string, i
 		return Credential{}, ErrVersionMismatch
 	case c.Deleted():
 		return Credential{}, ErrDeleted
+	}
+	if err := m.keyableEndpoint(tenantID, c.Provider); err != nil {
+		return Credential{}, err
 	}
 	next := cloneCredential(c)
 	if err := update(&next); err != nil {

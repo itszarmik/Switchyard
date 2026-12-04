@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,6 +59,9 @@ const (
 	codeTenantCredentialRejected = "tenant_credential_rejected"     //nolint:gosec // G101: an error code or reason, not a credential
 	codeCredentialUnavailable    = "credential_unavailable"         //nolint:gosec // G101: an error code or reason, not a credential
 	codeTenantCredentialLimited  = "tenant_credential_rate_limited" //nolint:gosec // G101: an error code or reason, not a credential
+	// codeTenantCredentialSaturated is every candidate's credential or
+	// endpoint at its max_concurrency.
+	codeTenantCredentialSaturated = "tenant_credential_saturated" //nolint:gosec // G101: an error code or reason, not a credential
 )
 
 // PaidByOperator is what the usage event and the ledger record as the
@@ -74,6 +78,9 @@ const (
 	causeUnknownKey  = "unknown_key"
 	causeUndecodable = "undecryptable"
 	causeKMSDown     = "kms_unavailable"
+	// causeNoCredential is a tenant endpoint that needs a key and has no
+	// credential.
+	causeNoCredential = "no_credential" //nolint:gosec // G101: a cause, not a credential
 )
 
 // credSlot is a request's credential for one provider, resolved once.
@@ -92,6 +99,11 @@ type credSlot struct {
 	// reason is why the provider is ineligible for the request, or "";
 	// cause says why a credential is unavailable.
 	reason, cause string
+	// lim is the credential's concurrency handle when it has a
+	// max_concurrency, or nil; ep is the tenant endpoint the provider is,
+	// or nil.
+	lim *health.Provider
+	ep  *endpointEntry
 }
 
 // probeClaim is a rejected credential's probe that the request took for
@@ -110,6 +122,12 @@ type byokState struct {
 	ctx    context.Context
 	tenant string
 	mode   string
+	// byok is set when the tenant's byok mode is preferred or required:
+	// its own keys apply to the configured providers. A tenant with
+	// endpoints has a byokState whatever its mode, for its endpoints'
+	// keys; ov is its overlay, or nil.
+	byok bool
+	ov   *tenantOverlay
 	// dryRun is set for explain: nothing it does may have a side effect
 	// (no probe claimed, no metric counted).
 	dryRun bool
@@ -128,15 +146,33 @@ type byokState struct {
 }
 
 // newByok returns the BYOK state of rec's caller, or nil when its byok is
-// off.
+// off and it has no endpoints (DESIGN §17.3).
 func (g *snapshot) newByok(ctx context.Context, rec *record) *byokState {
 	t := rec.caller
-	if t == nil || t.BYOK == "" || t.BYOK == config.BYOKOff {
+	if t == nil {
 		return nil
 	}
-	b := &byokState{g: g, ctx: ctx, tenant: t.ID, mode: t.BYOK, cfg: t.Credentials, db: g.directory().Credentials(t.ID), dryRun: rec.dryRun}
+	on := t.BYOK != "" && t.BYOK != config.BYOKOff
+	ov, dir := g.overlayDir(t.ID)
+	if !on && ov == nil {
+		return nil
+	}
+	// The overlay's endpoints and the credentials come from one
+	// directory load, so a key always goes with its endpoint's version.
+	b := &byokState{g: g, ctx: ctx, tenant: t.ID, mode: t.BYOK, byok: on, ov: ov, db: dir.Credentials(t.ID), dryRun: rec.dryRun}
+	if on {
+		b.cfg = t.Credentials
+	}
 	b.slots = b.inline[:0]
 	return b
+}
+
+// overlay returns the request's tenant overlay, or nil.
+func (b *byokState) overlay() *tenantOverlay {
+	if b == nil {
+		return nil
+	}
+	return b.ov
 }
 
 // required reports whether the request's tenant requires its own keys.
@@ -163,17 +199,12 @@ func (b *byokState) slot(provider string) *credSlot {
 		}
 	}
 	s := credSlot{provider: provider}
-	if c := b.db[provider]; c != nil {
-		// Health is kept under the key's payload, not the row's version,
-		// so a rewrap keeps it (P16 review A20).
-		s.id, s.version = c.Key(), c.Fingerprint()
-		key, err := b.g.resolveCredential(b.ctx, c)
-		if err != nil {
-			s.reason, s.cause = reasonCredentialUnavailable, unavailableCause(err)
-			reqctx.Logger(b.ctx).WarnContext(b.ctx, "a tenant credential cannot be used; its provider is ineligible for the request",
-				"provider", provider, "credential_id", c.ID, "error", err)
-		}
-		s.key = key
+	if strings.HasPrefix(provider, catalog.TenantProviderPrefix) {
+		b.endpointSlot(&s)
+	} else if !b.byok {
+		// The operator's key: byok is off, the state is the endpoints'.
+	} else if c := b.db[provider]; c != nil {
+		b.useCredential(&s, c)
 	} else if sec, ok := b.cfg[provider]; ok && sec.IsSet() {
 		s.key = sec.Value()
 		s.id, s.version = b.tenant+"/"+configCredentialPrefix+provider, keyVersion(s.key)
@@ -192,10 +223,81 @@ func (b *byokState) slot(provider string) *credSlot {
 	return &b.slots[len(b.slots)-1]
 }
 
+// useCredential makes s use the database credential c: its key,
+// resolved through the resolver's cache, and its concurrency handle.
+func (b *byokState) useCredential(s *credSlot, c *controlplane.Credential) {
+	// Health is kept under the key's payload, not the row's version, so a
+	// rewrap keeps it (P16 review A20).
+	s.id, s.version = c.Key(), c.Fingerprint()
+	key, err := b.g.resolveCredential(b.ctx, c)
+	if err != nil {
+		s.reason, s.cause = reasonCredentialUnavailable, unavailableCause(err)
+		reqctx.Logger(b.ctx).WarnContext(b.ctx, "a tenant credential cannot be used; its provider is ineligible for the request",
+			"provider", s.provider, "credential_id", c.ID, "error", err)
+	}
+	s.key = key
+	s.lim = b.g.credLimit(c)
+}
+
+// endpointSlot fills s, the slot of a tenant endpoint's provider: the
+// endpoint's key, a credential whose provider is "endpoint:<id>", or, for
+// auth none, no key with the endpoint itself as the payer
+// ("<tenant>/endpoint:<id>").
+func (b *byokState) endpointSlot(s *credSlot) {
+	var e *endpointEntry
+	if b.ov != nil {
+		e = b.ov.entries[s.provider]
+	}
+	switch {
+	case e == nil:
+		s.reason = reasonEndpointRefused
+		return
+	case e.adapter == nil:
+		s.ep, s.reason = e, e.reason
+		return
+	}
+	s.ep = e
+	cp := controlplane.EndpointProvider(e.ep.ID)
+	if e.ep.Auth == controlplane.AuthNone {
+		s.id, s.version = b.tenant+"/"+cp, e.ep.Version
+		return
+	}
+	if c := b.db[cp]; c != nil {
+		b.useCredential(s, c)
+		return
+	}
+	s.reason, s.cause = reasonCredentialUnavailable, causeNoCredential
+}
+
+// keyless reports whether s is a tenant endpoint that takes no key.
+func (s *credSlot) keyless() bool {
+	return s.ep != nil && s.ep.ep.Auth == controlplane.AuthNone
+}
+
+// keylessOnly reports whether every tenant slot the request used is a
+// keyless endpoint's, so that a refusal is not blamed on a key.
+func (b *byokState) keylessOnly() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for i := range b.slots {
+		if s := &b.slots[i]; s.id != "" {
+			if !s.keyless() {
+				return false
+			}
+			n++
+		}
+	}
+	return n > 0
+}
+
 // count counts an ineligibility, but for a dry run.
 func (b *byokState) count(provider, reason string) {
 	if !b.dryRun && b.g.metrics != nil {
-		b.g.metrics.credentialIneligible.WithLabelValues(provider, reason).Inc()
+		b.g.metrics.credentialIneligible.WithLabelValues(providerLabel(provider), reason).Inc()
 	}
 }
 
@@ -249,7 +351,20 @@ func (b *byokState) keep(d *catalog.Deployment) string {
 		b.count(d.Provider, r)
 		return r
 	}
+	if s.lim != nil && s.lim.IsSaturated() || s.ep != nil && s.ep.prov.IsSaturated() {
+		b.count(d.Provider, reasonCredentialSaturated)
+		return reasonCredentialSaturated
+	}
 	return ""
+}
+
+// limiter returns the concurrency handle of the credential the request
+// calls d with, or nil.
+func (b *byokState) limiter(d *catalog.Deployment) *health.Provider {
+	if s := b.tenantSlot(d.Provider); s != nil {
+		return s.lim
+	}
+	return nil
 }
 
 // usesTenantKey reports whether the request calls d with the tenant's own
@@ -427,9 +542,9 @@ func (g *snapshot) keyOutcome(rec *record, d *catalog.Deployment, kind providers
 	if s == nil {
 		switch kind {
 		case providers.KindAuth:
-			g.metrics.credentialOutcomes.WithLabelValues(d.Provider, credentialOperator, "auth").Inc()
+			g.metrics.credentialOutcomes.WithLabelValues(providerLabel(d.Provider), credentialOperator, "auth").Inc()
 		case providers.KindRateLimited:
-			g.metrics.credentialOutcomes.WithLabelValues(d.Provider, credentialOperator, "rate_limited").Inc()
+			g.metrics.credentialOutcomes.WithLabelValues(providerLabel(d.Provider), credentialOperator, "rate_limited").Inc()
 		}
 		return
 	}
@@ -445,21 +560,21 @@ func (g *snapshot) keyOutcome(rec *record, d *catalog.Deployment, kind providers
 			dep = d.ID
 		}
 		g.credHealth.reject(s.id, s.version, dep)
-		g.metrics.credentialOutcomes.WithLabelValues(d.Provider, credentialTenant, "auth").Inc()
+		g.metrics.credentialOutcomes.WithLabelValues(providerLabel(d.Provider), credentialTenant, "auth").Inc()
 	case providers.KindNotFound:
 		// A 404 to a tenant's key is usually a model its organization or
 		// project may not use (OpenAI's model_not_found, Gemini's model not
 		// enabled): key-scoped, like a 403, so that credential is out of
 		// that deployment until the recheck interval (P16 review B40).
 		g.credHealth.reject(s.id, s.version, d.ID)
-		g.metrics.credentialOutcomes.WithLabelValues(d.Provider, credentialTenant, "not_found").Inc()
+		g.metrics.credentialOutcomes.WithLabelValues(providerLabel(d.Provider), credentialTenant, "not_found").Inc()
 	case providers.KindRateLimited:
 		var after time.Duration
 		if isPE {
 			after = pe.RetryAfter
 		}
 		g.credHealth.limit(s.id, s.version, g.credCooldown(after))
-		g.metrics.credentialOutcomes.WithLabelValues(d.Provider, credentialTenant, "rate_limited").Inc()
+		g.metrics.credentialOutcomes.WithLabelValues(providerLabel(d.Provider), credentialTenant, "rate_limited").Inc()
 	case "":
 		g.credHealth.succeed(s.id, s.version, d.ID, started)
 		return
@@ -469,6 +584,7 @@ func (g *snapshot) keyOutcome(rec *record, d *catalog.Deployment, kind providers
 	}
 	if isPE {
 		pe.TenantKey = true
+		pe.Keyless = s.keyless()
 	}
 	res.Kind = providers.KindCanceled
 }
@@ -734,11 +850,13 @@ func credentialAnswer(model string, exclusions []catalog.Exclusion, b *byokState
 	if len(exclusions) == 0 {
 		return nil
 	}
-	limited, rejected, unavailable := false, false, false
+	limited, saturated, rejected, unavailable, other := false, false, false, false, false
 	for _, x := range exclusions {
 		switch x.Reason {
 		case reasonCredentialLimited:
 			limited = true
+		case reasonCredentialSaturated:
+			saturated = true
 		case reasonCredentialRejected:
 			rejected = true
 		case reasonCredentialUnavailable:
@@ -746,13 +864,23 @@ func credentialAnswer(model string, exclusions []catalog.Exclusion, b *byokState
 		case reasonBYOKRequired:
 			// No credential for the provider: says nothing of the others.
 		default:
-			return nil
+			other = true
 		}
 	}
 	switch {
+	case saturated:
+		// A candidate that only lacked a free slot may take the request
+		// a moment later, whatever excluded the others: retryable (P17
+		// review C6).
+		return &Error{Status: http.StatusTooManyRequests, Type: typeRateLimitErrors, Code: codeTenantCredentialSaturated, RetryAfter: time.Second,
+			Message: "The deployments of the model `" + model + "` that could serve this request use your organization's own credential or endpoint, which is at its max_concurrency. Please retry shortly."}
+	case other:
+		return nil
 	case limited:
 		return &Error{Status: http.StatusTooManyRequests, Type: typeRateLimitErrors, Code: codeTenantCredentialLimited, RetryAfter: b.cooldownLeft(),
 			Message: "The provider rate-limited your organization's own API key for every deployment of the model `" + model + "`. Please retry later."}
+	case rejected && b.keylessOnly():
+		return endpointRefused(0)
 	case rejected:
 		return &Error{Status: http.StatusBadRequest, Type: apierror.TypeInvalidRequest, Code: codeTenantCredentialRejected,
 			Message: "The provider rejected your organization's own API key for every deployment of the model `" + model + "`; replace the credential through the admin API."}
@@ -774,8 +902,22 @@ func unavailableText(cause string) string {
 		return "it was sealed under a key the gateway's key management service no longer uses (retired before a rewrap); ask the operator, or store the key again"
 	case causeUndecodable:
 		return "its stored ciphertext does not decrypt; store the key again"
+	case causeNoCredential:
+		return "your endpoint needs a key and none is stored for it; store a credential with provider endpoint:<id> through the admin API"
 	}
 	return "the key management service is unavailable right now. Please retry"
+}
+
+// endpointRefused is the answer to an attempt a tenant's own endpoint
+// without a key (auth none) refused (status 0 when it was refused
+// earlier): nothing for the tenant to replace in the gateway.
+func endpointRefused(status int) *Error {
+	msg := "Your organization's own endpoint refused the gateway's requests"
+	if status != 0 {
+		msg += " (HTTP " + strconv.Itoa(status) + ")"
+	}
+	return &Error{Status: http.StatusBadGateway, Type: apierror.TypeServer, Code: codeUpstreamError,
+		Message: msg + "; it takes no key (auth none), so check its own access settings (or give it an auth mode that sends a key)."}
 }
 
 // tenantKeyRejected is the answer to an attempt the provider refused

@@ -151,7 +151,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 		s.done.Go(func() { s.listen(bg) })
 	}
 	s.log.Info("control plane loaded", "version", c.Version, "tenants", len(d.Tenants), "keys", len(d.Keys),
-		"credentials", len(d.Credentials), "admin_tokens", len(d.AdminTokens))
+		"credentials", len(d.Credentials), "admin_tokens", len(d.AdminTokens), "endpoints", len(d.Endpoints))
 	return nil
 }
 
@@ -320,13 +320,13 @@ func (s *Syncer) sync(ctx context.Context, trigger string) {
 		s.publish(fullData(c), trigger, r)
 		return
 	}
-	if len(c.Tenants) == 0 && len(c.Keys) == 0 && len(c.Credentials) == 0 && len(c.AdminTokens) == 0 && c.Version == cur.Version {
+	if len(c.Tenants) == 0 && len(c.Keys) == 0 && len(c.Credentials) == 0 && len(c.AdminTokens) == 0 && len(c.Endpoints) == 0 && c.Version == cur.Version {
 		s.synced(trigger, r)
 		return
 	}
 	next := &Data{
 		Version: max(cur.Version, c.Version), Tenants: maps.Clone(cur.Tenants), Keys: maps.Clone(cur.Keys),
-		Credentials: maps.Clone(cur.Credentials), AdminTokens: maps.Clone(cur.AdminTokens),
+		Credentials: maps.Clone(cur.Credentials), AdminTokens: maps.Clone(cur.AdminTokens), Endpoints: maps.Clone(cur.Endpoints),
 	}
 	apply(next, c)
 	s.publish(next, trigger, r)
@@ -386,6 +386,7 @@ func fullData(c Changes) *Data {
 	d := &Data{
 		Version: c.Version, Tenants: make(map[string]*Tenant, len(c.Tenants)), Keys: make(map[string]*Key, len(c.Keys)),
 		Credentials: make(map[string]*Credential, len(c.Credentials)), AdminTokens: make(map[string]*AdminToken, len(c.AdminTokens)),
+		Endpoints: make(map[string]*Endpoint, len(c.Endpoints)),
 	}
 	apply(d, c)
 	return d
@@ -431,6 +432,17 @@ func apply(d *Data, c Changes) {
 			continue
 		}
 		d.AdminTokens[t.ID] = t
+	}
+	if d.Endpoints == nil {
+		d.Endpoints = make(map[string]*Endpoint)
+	}
+	for i := range c.Endpoints {
+		e := &c.Endpoints[i]
+		if e.Deleted() {
+			delete(d.Endpoints, e.Key())
+			continue
+		}
+		d.Endpoints[e.Key()] = e
 	}
 }
 

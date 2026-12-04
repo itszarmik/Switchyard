@@ -11,6 +11,7 @@ import (
 	"switchyard/internal/catalog"
 	"switchyard/internal/config"
 	"switchyard/internal/health"
+	"switchyard/internal/providers"
 	"switchyard/internal/router"
 	"switchyard/internal/schema"
 )
@@ -59,6 +60,23 @@ func (g *snapshot) resolve(name, endpoint, wantType string) (catalog.Resolution,
 		return res, wrongModelType(name, res.Model.Type, endpoint)
 	}
 	return res, nil
+}
+
+// resolveFor is resolve for a tenant with the overlay ov (nil for none):
+// its tenant-only models and deployments resolve first, and a catalog
+// model gains its endpoints' deployments that serve it (DESIGN §17.3).
+func (g *snapshot) resolveFor(ov *tenantOverlay, name, endpoint, wantType string) (catalog.Resolution, *Error) {
+	if res, ok := ov.resolve(name); ok {
+		if res.Model.Type != wantType {
+			return res, wrongModelType(name, res.Model.Type, endpoint)
+		}
+		return res, nil
+	}
+	res, e := g.resolve(name, endpoint, wantType)
+	if e != nil {
+		return res, e
+	}
+	return ov.extend(res), nil
 }
 
 // imageTokens is the input-token estimate of one image part
@@ -124,6 +142,44 @@ type planEntry struct {
 	dropped []schema.Capability
 	health  *health.Deployment
 	prov    *health.Provider
+	// cred is the concurrency handle of the tenant credential the request
+	// calls d with, when that credential has a max_concurrency, or nil
+	// (DESIGN §17.3). Every attempt on d holds a slot of prov and, with
+	// it, of cred: acquire and release take and give back both.
+	cred *health.Provider
+	// adapter is the adapter of a tenant endpoint's deployment, of the
+	// endpoint version the request was planned on (P17 review C1), or nil
+	// for a catalog deployment, whose adapter is the snapshot's.
+	adapter providers.Adapter
+}
+
+// acquire takes the attempt's concurrency slots, of the provider and of
+// the credential, without waiting: "" when it may go, else why not.
+func (e *planEntry) acquire() string {
+	if !e.prov.Acquire() {
+		if e.d.TenantOwned() {
+			return reasonCredentialSaturated
+		}
+		return "provider at max_concurrency " + strconv.Itoa(e.prov.Max())
+	}
+	if e.cred != nil && !e.cred.Acquire() {
+		e.prov.Release()
+		return reasonCredentialSaturated
+	}
+	return ""
+}
+
+// release gives back the slots acquire took.
+func (e *planEntry) release() {
+	if e.cred != nil {
+		e.cred.Release()
+	}
+	e.prov.Release()
+}
+
+// saturated reports whether acquire would refuse an attempt now.
+func (e *planEntry) saturated() bool {
+	return e.prov.IsSaturated() || e.cred != nil && e.cred.IsSaturated()
 }
 
 // plan is the ordered list of deployments a request may be sent to: the
@@ -242,7 +298,7 @@ func (g *snapshot) buildPlan(p *plan, res catalog.Resolution, required schema.Ca
 		}
 		p.entries = append(p.entries, planEntry{
 			d: pick.Deployment, dropped: pick.Dropped,
-			health: g.deps[pick.Deployment.ID], prov: g.provs[pick.Deployment.Provider],
+			health: g.deps[pick.Deployment.ID], prov: g.provs[pick.Deployment.Provider], cred: byok.limiter(pick.Deployment),
 		})
 	}
 	return nil

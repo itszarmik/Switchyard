@@ -170,6 +170,8 @@ func upstreamError(err error) *Error {
 			}
 		}
 		return e
+	case pe.Kind == providers.KindAuth && pe.Keyless:
+		return endpointRefused(pe.Status)
 	case pe.Kind == providers.KindAuth && pe.TenantKey:
 		return tenantKeyRejected(pe.Status)
 	case pe.Kind == providers.KindAuth:

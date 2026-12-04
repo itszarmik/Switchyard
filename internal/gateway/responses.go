@@ -154,7 +154,7 @@ func (g *snapshot) responsesCapabilities(d *catalog.Deployment) schema.Capabilit
 
 // nativeResponses reports whether d serves the Responses API natively.
 func (g *snapshot) nativeResponses(d *catalog.Deployment) bool {
-	_, ok := g.adapters[d.Provider].(providers.Responder)
+	_, ok := g.adapterOf(d.Provider).(providers.Responder)
 	return ok && d.ProviderType == "openai" && d.Capabilities.Has(schema.CapResponses)
 }
 
@@ -190,7 +190,11 @@ func (g *snapshot) responsesStage(ex Exchange, rec *record, req *schema.Response
 			return s
 		}
 		r, dropped := req.Without(dropFields(e.dropped)...)
-		adapter := g.adapters[d.Provider].(providers.Responder)
+		adapter, ok := g.entryAdapter(e).(providers.Responder)
+		if !ok {
+			// A tenant endpoint removed since native was checked.
+			adapter = goneResponder{}
+		}
 		rreq := &providers.ResponsesRequest{Responses: r, UpstreamModel: d.UpstreamModel, Header: ex.Header(), APIKey: rec.byok.keyFor(d)}
 		// The answer is not a chat answer, so it is not offered for
 		// shadow comparison.

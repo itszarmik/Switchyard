@@ -128,6 +128,10 @@ type Effective struct {
 	// defaults applied, chosen as Cache is: the base policy's block,
 	// replaced whole by the governance rule's set.hedging.
 	Hedging config.HedgingPolicy
+	// NoTenantEndpoints is set when the base policy says
+	// tenant_endpoints: deny: the tenants' own endpoints (DESIGN §17.3)
+	// are not candidates. Rules do not change it.
+	NoTenantEndpoints bool
 	// Warnings explain header values that were ignored because they would
 	// have loosened the policy. The gateway returns them in the
 	// X-Switchyard-Policy-Warning response header.

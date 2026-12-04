@@ -38,6 +38,7 @@ import (
 	"switchyard/internal/catalog"
 	"switchyard/internal/config"
 	"switchyard/internal/controlplane"
+	"switchyard/internal/egress"
 	"switchyard/internal/health"
 	"switchyard/internal/policy"
 	"switchyard/internal/providers"
@@ -129,6 +130,13 @@ type Options struct {
 	// crossed), as on a freshly started gateway. It must not serve
 	// traffic.
 	Offline bool
+	// EgressResolver resolves tenant endpoints' host names for the egress
+	// policy (DESIGN §17.3); nil means the system's resolver. Tests set it.
+	EgressResolver egress.Resolver
+	// Installation is the control plane's installation id, from which the
+	// gateway's hop id (HeaderHop, loop protection) derives; "" sends and
+	// checks none.
+	Installation string
 }
 
 // Gateway serves the OpenAI-compatible endpoints. It is safe for concurrent
@@ -186,6 +194,12 @@ type shared struct {
 	// health (bring your own key).
 	creds      *secrets.CredentialResolver
 	credHealth *credTracker
+	// credLimits are the tenant credentials' concurrency handles, and
+	// endpoints the tenant endpoints (DESIGN §17.3).
+	credLimits *credLimits
+	endpoints  *endpointLayer
+	// hop is this gateway's hop id (HeaderHop), or "".
+	hop string
 }
 
 // snapshot is the gateway's state derived from one configuration. It is
@@ -288,8 +302,23 @@ func New(opts Options) (*Gateway, error) {
 	}
 	sh.metrics = met
 	sh.health = health.New(health.Options{Config: trackerConfig(withRoutingDefaults(cfg.Routing)), Observer: met, Now: opts.Clock})
+	sh.credLimits = newCredLimits(cfg.ControlPlane.Credentials.MaxConcurrency, sh.health)
+	var pol *egress.Policy
+	if ep := &cfg.ControlPlane.Endpoints; ep.Enabled && !opts.Offline {
+		if pol, err = egress.New(ep.Egress.EgressConfig(), egress.Options{Resolver: opts.EgressResolver, Registerer: opts.Registry, Logger: opts.Logger}); err != nil {
+			met.unregister(opts.Registry)
+			return nil, fmt.Errorf("gateway: control_plane.endpoints.egress: %w", err)
+		}
+	}
+	loopID := cfg.ControlPlane.Endpoints.LoopID
+	if loopID == "" {
+		loopID = opts.Installation
+	}
+	sh.hop = HopID(loopID)
+	sh.endpoints = newEndpointLayer(cfg.ControlPlane.Endpoints, pol, sh.health, sh.hop, opts.Logger)
 
 	g := &Gateway{shared: sh}
+	sh.endpoints.current = g.current
 	s, err := g.build(cfg, opts.ConfigVersion, g.now())
 	if err != nil {
 		met.unregister(opts.Registry)

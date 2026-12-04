@@ -25,6 +25,10 @@ type Credential struct {
 	Provider string
 	// Hint is the key's last four characters.
 	Hint string
+	// MaxConcurrency is the most in-flight requests per replica the
+	// tenant asked for with this credential, 0 for none (the operator's
+	// default and cap apply: control_plane.credentials.max_concurrency).
+	MaxConcurrency int
 	// Sealed is the key, sealed (secrets.Seal) bound to Binding. A
 	// deleted credential's is cleared.
 	Sealed secrets.Sealed

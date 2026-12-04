@@ -104,10 +104,10 @@ func TestPolicyDefaults(t *testing.T) {
 	pc := PromptCachePolicyWithDefaults(PromptCachePolicy{})
 	h := HedgingPolicyWithDefaults(HedgingPolicy{})
 	want := []Policy{
-		{ID: "a", BaselineModel: "m", Substitution: Substitution{Mode: "pinned", MaxQualityDrop: 0.05}, RoutingMode: "enforce", OnUnmet: "best_effort", Cache: cache, PromptCache: pc, Hedging: h},
-		{ID: "b", BaselineModel: "m", Substitution: Substitution{Mode: "equivalent"}, RoutingMode: "observe", OnUnmet: "reject", Cache: cache, PromptCache: pc, Hedging: h},
+		{ID: "a", BaselineModel: "m", Substitution: Substitution{Mode: "pinned", MaxQualityDrop: 0.05}, RoutingMode: "enforce", OnUnmet: "best_effort", Cache: cache, PromptCache: pc, Hedging: h, TenantEndpoints: "allow"},
+		{ID: "b", BaselineModel: "m", Substitution: Substitution{Mode: "equivalent"}, RoutingMode: "observe", OnUnmet: "reject", Cache: cache, PromptCache: pc, Hedging: h, TenantEndpoints: "allow"},
 		{ID: "c", BaselineModel: "m", Substitution: Substitution{Mode: "pinned", MaxQualityDrop: 0.1}, RoutingMode: "enforce", OnUnmet: "best_effort",
-			Rules: []Rule{{Name: "r", Set: PolicyOverride{MinQuality: 0.9}}}, Cache: cache, PromptCache: pc, Hedging: h},
+			Rules: []Rule{{Name: "r", Set: PolicyOverride{MinQuality: 0.9}}}, Cache: cache, PromptCache: pc, Hedging: h, TenantEndpoints: "allow"},
 	}
 	if diff := cmp.Diff(want, cfg.Policies); diff != "" {
 		t.Errorf("policies (-want +got):\n%s", diff)

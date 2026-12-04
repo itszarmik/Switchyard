@@ -140,6 +140,10 @@ type CandidateInfo struct {
 	// DESIGN §16.2). Never a key or a credential id. The router leaves it
 	// empty; the gateway's explain fills it in.
 	Credential string `json:"credential,omitempty"`
+	// Source is tenant_endpoint for a deployment of the caller's own
+	// endpoint (DESIGN §17.3), and empty for the catalog's. The gateway's
+	// explain fills it in.
+	Source string `json:"source,omitempty"`
 	// Notes flag estimates that used a fallback (NoteNoQualityPrior,
 	// NoteNoLatency, NotePricingUnknown), the prompt cache's part in
 	// the cost (NotePromptCacheWarm, NoteCacheWrite), and capabilities

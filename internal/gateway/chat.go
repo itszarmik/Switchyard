@@ -175,7 +175,7 @@ func (g *snapshot) chatStage(ex Exchange, rec *record, req *schema.ChatRequest, 
 	return func(e *planEntry) staged {
 		d := e.d
 		r, dropped := req.Without(dropFields(e.dropped)...)
-		adapter := g.adapters[d.Provider]
+		adapter := g.entryAdapter(e)
 		preq := &providers.Request{
 			Chat: r, UpstreamModel: d.UpstreamModel, Header: ex.Header(),
 			MaxOutputTokens: d.Model.MaxOutputTokens, Capabilities: d.Capabilities,

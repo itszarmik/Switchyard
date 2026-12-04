@@ -55,6 +55,19 @@ config:
       enabled: true
       endpoint: http://otel-collector.observability.svc:4318
       sample_ratio: 0.1
+  # Tenants in the database, with their own endpoints behind the egress
+  # policy (DESIGN §16.3).
+  control_plane:
+    enabled: true
+    credentials:
+      max_concurrency: {default: 4, max: 32}
+    endpoints:
+      enabled: true
+      max_per_tenant: 5
+      max_concurrency: {max: 64}
+      egress:
+        allow_cidrs: [10.200.0.0/16]
+        allow_hosts: ["*.openai.azure.com", "*.example-llm.com"]
   tenants:
     - id: default
       policy: default

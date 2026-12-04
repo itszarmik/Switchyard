@@ -70,6 +70,8 @@ func (st *loadState) checkModelID(path, id string) {
 		st.errorAt(path, `must not contain "@", which separates model and provider in deployment ids`)
 	case id == "auto" || strings.HasPrefix(id, "auto:"):
 		st.errorAt(path, `"auto" and the "auto:" prefix are reserved for virtual models`)
+	case ReservedMetricLabel(id):
+		st.errorAt(path, `is reserved: the metrics label tenants' own endpoints and models with it`)
 	case !modelIDRE.MatchString(id):
 		st.errorAt(path, fmt.Sprintf("must match %s, got %s", modelIDRE, st.describe(path, id)))
 	}

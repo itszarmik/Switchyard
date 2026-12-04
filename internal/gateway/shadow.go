@@ -177,6 +177,12 @@ func (r *record) offerShadow() {
 	if comparison == nil || comparison.Model.ID == d.Model.ID {
 		return
 	}
+	if d.TenantOwned() || comparison.TenantOwned() {
+		// A tenant endpoint's answers and calls are its tenant's: the
+		// operator's shadow runner and judge never see or make them
+		// (DESIGN §17.3).
+		return
+	}
 	eff := rt.eff
 	r.g.shadow.Offer(shadow.Sample{
 		RequestID: reqctx.RequestID(r.ctx), Tenant: r.tenant, KeyID: r.keyID, Time: r.start,

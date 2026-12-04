@@ -478,6 +478,10 @@ policies:
     allowed_profiles: [cheap]
     require_tags: [zdr]
     baseline_model: claude-sonnet-5-5
+    # The tenants' own endpoints (control_plane.endpoints) are not
+    # zero-data-retention as far as the operator knows: keep them out.
+    # Default allow.
+    tenant_endpoints: deny
     on_unmet: reject
   # Interactive traffic where tail latency matters more than a few percent
   # more calls: hedged requests (DESIGN §14.9). Uncomment to use it.
@@ -632,6 +636,43 @@ tenants:
 #     # How long a key the provider refused stays out of its tenant's
 #     # routing before one request tries it again.
 #     recheck_interval: 5m
+#     # The default and the cap of a credential's max_concurrency, its
+#     # in-flight requests per replica (0: none). A saturated credential's
+#     # deployments are skipped (credential_saturated).
+#     max_concurrency: {default: 0, max: 64}
+#   # Tenant endpoints: a database tenant's own provider endpoints (its
+#   # Azure OpenAI resource, a self-hosted vLLM server), managed through
+#   # /admin/v1/tenants/{id}/endpoints, serving catalog models for that
+#   # tenant only, or models of its own. Every connection to one passes
+#   # the egress policy, checked on the address actually dialed: private,
+#   # loopback, link-local (cloud metadata) and other internal ranges are
+#   # refused unless allow_cidrs opens them. Restart-only.
+#   endpoints:
+#     enabled: true
+#     max_per_tenant: 10
+#     max_models: 20
+#     # An endpoint's in-flight requests (and connections) per replica:
+#     # the default when the tenant sets none, and the most it may set.
+#     max_concurrency: {default: 32, max: 256}
+#     # The most bytes of one response, a whole stream included; tenant
+#     # endpoints' responses are never decompressed.
+#     max_response_bytes: 64MiB
+#     # Loop protection's id (X-Switchyard-Hop) is derived from the
+#     # control plane's installation id; give a staging restored from a
+#     # production backup, or each region sharing a control plane, its own.
+#     # loop_id: staging-eu
+#     # Each endpoint's default timeouts, and the most it may set.
+#     timeouts: {connect: 5s, first_token: 30s, idle: 60s, total: 10m}
+#     egress:
+#       # A VPC range peered with tenants' networks; never a range
+#       # holding your own services. At most /8 (IPv4) or /32 (IPv6);
+#       # metadata and link-local addresses stay denied regardless.
+#       allow_cidrs: [10.200.0.0/16]
+#       deny_cidrs: []
+#       # Restrict tenants to these host names (empty: any public host).
+#       allow_hosts: ["*.openai.azure.com", "*.example-llm.com"]
+#       allowed_ports: [443]
+#       allow_http: false
 
 # Budget settings for every tenant.
 budgets:

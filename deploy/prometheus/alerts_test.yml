@@ -316,3 +316,26 @@ tests:
               summary: "40 trace spans dropped in 15 minutes"
               description: "The trace exporter could not deliver spans to the collector (telemetry.tracing.endpoint), or its queue was full. Requests are unaffected; traces are incomplete."
               runbook_url: "https://github.com/itszarmik/Switchyard/blob/main/docs/runbook.md#trace-spans-dropped"
+
+  # A tenant endpoint's host resolved to a loopback address twice; the
+  # create-time URL refusals (reason url, host) do not count.
+  - interval: 1m
+    input_series:
+      - series: 'switchyard_egress_denied_total{reason="address"}'
+        values: '0 0 2 2 2'
+      - series: 'switchyard_egress_denied_total{reason="host"}'
+        values: '0 5 9 9 9'
+      - series: 'switchyard_egress_denied_total{reason="redirect"}'
+        values: '0 7 30 30 30'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: SwitchyardEgressDenied
+      - eval_time: 3m
+        alertname: SwitchyardEgressDenied
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "2 tenant endpoint connections refused by the egress policy in 15 minutes"
+              description: "A tenant endpoint's host resolved to a denied address. The gateway refused the connection; the tenant's requests fall back or fail as if the endpoint were down. The gateway's INFO log lines of the refusals name the tenant, the endpoint and the host."
+              runbook_url: "https://github.com/itszarmik/Switchyard/blob/main/docs/runbook.md#egress-denials"

@@ -66,6 +66,9 @@ type credentialObject struct {
 	Provider string    `json:"provider"`
 	Hint     string    `json:"hint"`
 	KMS      kmsObject `json:"kms"`
+	// MaxConcurrency is the tenant's limit of in-flight requests per
+	// replica with the credential, 0 for the operator's default.
+	MaxConcurrency int `json:"max_concurrency"`
 	// Status is active or deleted, or, as this replica's routing knows
 	// it, rejected (the provider refused the key) or rate_limited.
 	Status    string     `json:"status"`
@@ -87,14 +90,18 @@ type kmsObject struct {
 // credentialBody is the body of POST /admin/v1/tenants/{id}/credentials;
 // PUT takes api_key alone.
 type credentialBody struct {
-	ID       string `json:"id"`
-	Provider string `json:"provider"`
-	APIKey   string `json:"api_key"`
+	ID             string `json:"id"`
+	Provider       string `json:"provider"`
+	APIKey         string `json:"api_key"`
+	MaxConcurrency int    `json:"max_concurrency"`
 }
 
 // replaceBody is the body of PUT /admin/v1/tenants/{id}/credentials/{cred}.
 type replaceBody struct {
 	APIKey string `json:"api_key"`
+	// MaxConcurrency, when given, replaces the credential's; with no
+	// api_key, it is all that changes (no KMS call).
+	MaxConcurrency *int `json:"max_concurrency"`
 }
 
 // credentialObjectOf shows c, to the request's actor: a tenant admin
@@ -102,7 +109,7 @@ type replaceBody struct {
 // operator's account).
 func (a *Admin) credentialObjectOf(r *http.Request, c *Credential) credentialObject {
 	o := credentialObject{
-		Object: "credential", ID: c.ID, Tenant: c.TenantID, Provider: c.Provider, Hint: c.Hint,
+		Object: "credential", ID: c.ID, Tenant: c.TenantID, Provider: c.Provider, Hint: c.Hint, MaxConcurrency: c.MaxConcurrency,
 		KMS:    kmsObject{Backend: c.Sealed.Backend, KeyID: c.Sealed.KeyID},
 		Status: credentialActive, CreatedAt: timePtr(c.CreatedAt), UpdatedAt: timePtr(c.UpdatedAt),
 		DeletedAt: timePtr(c.DeletedAt), Version: c.Version,
@@ -309,18 +316,24 @@ func (a *Admin) verifyAllowed(w http.ResponseWriter, tenant string) (*adminError
 		message: fmt.Sprintf("At most %d keys a minute may be verified per tenant on each gateway replica; retry later, or store the key without ?verify=true.", verifyPerMinute)}, false
 }
 
-// verify checks key against provider when asked to, before anything is
-// stored: a key the provider refuses is 400 credential_rejected, and one
-// it could not be checked with is 502 verification_unavailable. Neither
-// is stored. The provider's answer is never echoed. It is called once the
-// request has passed every other check, right before the provider call,
-// and only then takes one of tenant's verifications (verifyAllowed; P16
-// review B27), so a malformed request uses none.
-func (a *Admin) verify(w http.ResponseWriter, r *http.Request, tenant, provider, key string, want bool) (*bool, *adminError) {
+// verifyWith checks key when asked to, before anything is stored: against
+// the configured provider, or, for an endpoint's credential, against the
+// tenant endpoint ep through the egress policy. A key refused is 400
+// credential_rejected; one that could not be checked is 502
+// verification_unavailable (an endpoint: 502 endpoint_unreachable, saying
+// nothing of why). Neither is stored, and the answer is never echoed. It
+// is called once the request has passed every other check, right before
+// the call, and only then takes one of tenant's verifications
+// (verifyAllowed; P16 review B27), so a malformed request uses none.
+func (a *Admin) verifyWith(w http.ResponseWriter, r *http.Request, tenant, key string, want bool, ep *Endpoint, provider string) (*bool, *adminError) {
 	if !want {
 		return nil, nil
 	}
-	if a.o.Verify == nil {
+	call := func(ctx context.Context) error { return a.o.Verify(ctx, provider, key) }
+	if ep != nil {
+		call = func(ctx context.Context) error { return a.o.VerifyEndpoint(ctx, ep, key) }
+	}
+	if ep == nil && a.o.Verify == nil || ep != nil && a.o.VerifyEndpoint == nil {
 		return nil, &adminError{status: http.StatusBadGateway, errType: apierror.TypeServer, code: codeVerificationFailed, param: "verify",
 			message: "This gateway cannot verify credentials; retry without ?verify=true."}
 	}
@@ -329,7 +342,7 @@ func (a *Admin) verify(w http.ResponseWriter, r *http.Request, tenant, provider,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), verifyTimeout)
 	defer cancel()
-	err := a.o.Verify(ctx, provider, key)
+	err := call(ctx)
 	if err == nil {
 		ok := true
 		return &ok, nil
@@ -338,6 +351,9 @@ func (a *Admin) verify(w http.ResponseWriter, r *http.Request, tenant, provider,
 	if errors.As(err, &pe) && pe.Kind == providers.KindAuth {
 		return nil, &adminError{status: http.StatusBadRequest, code: codeCredentialRejected, param: "api_key",
 			message: fmt.Sprintf("The provider rejected the API key (HTTP %d); nothing was stored.", pe.Status)}
+	}
+	if ep != nil {
+		return nil, unreachable() // nothing of what the endpoint's network said
 	}
 	reason := "the provider could not be reached"
 	if errors.As(err, &pe) {
@@ -379,7 +395,7 @@ func (a *Admin) createCredential(w http.ResponseWriter, r *http.Request) {
 	}
 	key := body.APIKey
 	body.APIKey = ""
-	c := Credential{ID: body.ID, TenantID: tenantID, Provider: body.Provider, Hint: hint(key)}
+	c := Credential{ID: body.ID, TenantID: tenantID, Provider: body.Provider, Hint: hint(key), MaxConcurrency: body.MaxConcurrency}
 	if c.ID == "" {
 		var err error
 		if c.ID, err = randomID("cred_"); err != nil {
@@ -398,7 +414,12 @@ func (a *Admin) createCredential(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, auditCredentialCreate, *e, attrs...)
 		return
 	}
-	verified, e := a.verify(w, r, tenantID, c.Provider, key, want)
+	ep, e := a.endpointOfCredential(ctx, r, tenantID, c.Provider)
+	if e != nil {
+		fail(w, r, auditCredentialCreate, *e, attrs...)
+		return
+	}
+	verified, e := a.verifyWith(w, r, tenantID, key, want, ep, c.Provider)
 	if e != nil {
 		fail(w, r, auditCredentialCreate, *e, attrs...)
 		return
@@ -410,6 +431,16 @@ func (a *Admin) createCredential(w http.ResponseWriter, r *http.Request) {
 	}
 	c.Sealed = sealed
 	created, err := a.o.Store.CreateCredential(ctx, c)
+	if _, isEndpoint := EndpointOf(c.Provider); isEndpoint && errors.Is(err, ErrNotFound) {
+		// The endpoint was deleted (or made auth none) since the check
+		// above: the store refuses inside its write (P17 review A6, B4).
+		_, e := a.endpointOfCredential(ctx, r, tenantID, c.Provider)
+		if e == nil {
+			e = &adminError{status: http.StatusBadRequest, code: codeInvalidValue, param: "provider", message: "provider endpoint:<id> must name one of the tenant's endpoints, whose auth sends a key (not none)."}
+		}
+		fail(w, r, auditCredentialCreate, *e, attrs...)
+		return
+	}
 	if err != nil {
 		fail(w, r, auditCredentialCreate, credentialError(r, err), attrs...)
 		return
@@ -435,11 +466,28 @@ func (a *Admin) checkCredential(c *Credential, key string) *adminError {
 			message: "id must not be \"operator\" or start with \"config\": the usage ledger uses those for the operator's keys and the configuration's credentials."}
 	}
 	cfg := a.o.Config()
-	if !slices.ContainsFunc(cfg.Providers, func(p config.Provider) bool { return p.ID == c.Provider }) {
+	_, endpoint := EndpointOf(c.Provider)
+	switch {
+	case endpoint && !cfg.ControlPlane.Endpoints.Enabled:
+		return &endpointsOff
+	case !endpoint && !slices.ContainsFunc(cfg.Providers, func(p config.Provider) bool { return p.ID == c.Provider }):
 		return &adminError{status: http.StatusBadRequest, code: codeInvalidValue, param: "provider",
-			message: "provider must be the id of a provider of the configuration."}
+			message: "provider must be the id of a provider of the configuration, or endpoint:<id> for one of the tenant's endpoints."}
+	}
+	if e := checkCredentialConcurrency(cfg, c.MaxConcurrency); e != nil {
+		return e
 	}
 	return checkAPIKey(key)
+}
+
+// checkCredentialConcurrency checks a credential's max_concurrency:
+// between 0 (the operator's default) and the operator's cap.
+func checkCredentialConcurrency(cfg *config.Config, n int) *adminError {
+	if m := cfg.ControlPlane.Credentials.MaxConcurrency.Max; n < 0 || m > 0 && n > m {
+		return &adminError{status: http.StatusBadRequest, code: codeInvalidValue, param: "max_concurrency",
+			message: fmt.Sprintf("max_concurrency must be between 0 (the operator's default) and %d (control_plane.credentials.max_concurrency.max).", max(m, 0))}
+	}
+	return nil
 }
 
 // reservedCredentialID reports whether id is one the usage ledger uses for
@@ -495,9 +543,18 @@ func (a *Admin) replaceCredential(w http.ResponseWriter, r *http.Request) {
 	}
 	key := body.APIKey
 	body.APIKey = ""
-	if e := checkAPIKey(key); e != nil {
-		fail(w, r, auditCredentialReplace, *e, attrs...)
-		return
+	limitOnly := key == "" && body.MaxConcurrency != nil
+	if !limitOnly {
+		if e := checkAPIKey(key); e != nil {
+			fail(w, r, auditCredentialReplace, *e, attrs...)
+			return
+		}
+	}
+	if body.MaxConcurrency != nil {
+		if e := checkCredentialConcurrency(a.o.Config(), *body.MaxConcurrency); e != nil {
+			fail(w, r, auditCredentialReplace, *e, attrs...)
+			return
+		}
 	}
 	ctx, cancel := storeCtx(r)
 	defer cancel()
@@ -517,7 +574,28 @@ func (a *Admin) replaceCredential(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, auditCredentialReplace, storeError(r, ErrVersionMismatch, "credential"), attrs...)
 		return
 	}
-	verified, e := a.verify(w, r, tenantID, cur.Provider, key, want)
+	if limitOnly {
+		c, err := a.o.Store.UpdateCredential(ctx, tenantID, credID, ifv, func(c *Credential) error {
+			c.MaxConcurrency = *body.MaxConcurrency
+			return nil
+		})
+		if err != nil {
+			fail(w, r, auditCredentialReplace, credentialError(r, err), attrs...)
+			return
+		}
+		server.Audit(r, auditCredentialReplace, server.AuditOK, append(attrs, slog.Int("max_concurrency", c.MaxConcurrency), slog.Int64("version", c.Version))...)
+		a.applied(w, r)
+		writeJSON(w, http.StatusOK, a.credentialObjectOf(r, &c), c.Version)
+		return
+	}
+	var ep *Endpoint
+	if _, ok := EndpointOf(cur.Provider); ok && want {
+		if ep, e = a.endpointOfCredential(ctx, r, tenantID, cur.Provider); e != nil {
+			fail(w, r, auditCredentialReplace, *e, attrs...)
+			return
+		}
+	}
+	verified, e := a.verifyWith(w, r, tenantID, key, want, ep, cur.Provider)
 	if e != nil {
 		fail(w, r, auditCredentialReplace, *e, attrs...)
 		return
@@ -529,6 +607,9 @@ func (a *Admin) replaceCredential(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := a.o.Store.UpdateCredential(ctx, tenantID, credID, ifv, func(c *Credential) error {
 		c.Sealed, c.Hint = sealed, hint(key)
+		if body.MaxConcurrency != nil {
+			c.MaxConcurrency = *body.MaxConcurrency
+		}
 		return nil
 	})
 	if err != nil {

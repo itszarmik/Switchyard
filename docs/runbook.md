@@ -57,6 +57,9 @@ prompts, responses, API keys, the admin token, DSNs or Redis passwords.
   [Provider key rejected](#provider-key-rejected) ·
   [Tenant key rejected](#tenant-key-rejected) ·
   [KEK rotation and rewrap](#kek-rotation-and-rewrap) ·
+  [A tenant endpoint is down](#a-tenant-endpoint-is-down) ·
+  [Egress denials](#egress-denials) ·
+  [Opening a VPC range for tenant endpoints](#opening-a-vpc-range-for-tenant-endpoints) ·
   [Gemini tool calls rejected: missing thought signature](#gemini-tool-calls-rejected-missing-thought-signature)
 - Money: [Budget exhausted](#budget-exhausted) ·
   [Usage events dropped](#usage-events-dropped) ·
@@ -561,6 +564,120 @@ wrong project). The tenant, or you, replaces it:
 `{"api_key":"…"}`, which checks the new key with the provider before
 storing it. A configuration tenant's key is in the file
 (`tenants[].credentials`): fix it and reload.
+
+## A tenant endpoint is down
+
+**Symptom.** A tenant with its own endpoint (DESIGN §17.3) is served by the
+catalog's deployments instead (`X-Switchyard-Route-Reason: fallback:…`,
+`X-Switchyard-Provider` not its `~<tenant>.<endpoint>`), or, for a model
+of its own that only its endpoints serve, gets `502`/`503`
+(`no_healthy_upstream` once the endpoint's breaker opens),
+`429 tenant_credential_saturated` (its `max_concurrency` reached), or
+`503 credential_unavailable` ("your endpoint needs a key and none is
+stored for it").
+
+**Signal.** `switchyard_upstream_requests_total{provider="tenant_endpoint"}`
+by `outcome` (`transport`, `timeout`, `server_error`, `auth`);
+`switchyard_circuit_transitions_total{deployment="tenant_endpoint"}`;
+`switchyard_credential_ineligible_total{provider="tenant_endpoint"}` by
+`reason`. Metrics never name the tenant or the endpoint: the request's
+access-log line and usage event do (`provider`, `deployment`), and
+`POST /switchyard/v1/route/explain` with the tenant's key shows each
+candidate with `"source": "tenant_endpoint"` and why it was excluded.
+
+A `508 loop_detected` on a client's request means an endpoint points back
+at the gateway (its own public URL, or another gateway that routes back):
+fix or delete that endpoint. Loop protection relies on the
+`X-Switchyard-Hop` header surviving the round trip: an intermediary that
+strips unknown headers (some CDNs, WAFs, API gateways) between the
+endpoint and the gateway defeats it, and only the endpoint's concurrency
+limit and the key's rate limit then bound the loop; consider listing your
+own ingress addresses in `deny_cidrs`. The hop id it sends to tenant
+endpoints is a stable hash of the installation id (or of
+`control_plane.endpoints.loop_id`). Two separately operated deployments
+that share an installation id (a staging restored from a production
+backup, regions sharing one control plane) refuse each other's
+tenant-endpoint traffic with 508 unless each sets its own `loop_id`.
+
+**Impact.** That tenant only. The endpoint has its own breaker, cooldown
+and concurrency handle on each replica; the operator's providers and other
+tenants are untouched.
+
+**What to do.** It is the tenant's endpoint: tell the tenant (its own
+monitoring, its own provider's status page). Check the endpoint is still
+reachable through the policy: `PUT …/endpoints/<id>?verify=true` with the
+same body. If the tenant's key is refused, replace the credential
+(`PUT …/credentials/<cred>?verify=true`). A tenant that wants traffic off
+it at once deletes the endpoint, or the operator does
+(`DELETE /admin/v1/tenants/<id>/endpoints/<endpoint>`), which also
+shreds its key; every replica forgets it at its next sync.
+
+## Egress denials
+
+**Symptom.** `SwitchyardEgressDenied` fires; a tenant reports its endpoint
+"unreachable" (`502 endpoint_unreachable` on `?verify=true`, failovers on
+requests) although it answers from the internet; or an endpoint create is
+`400 egress_denied`.
+
+**Signal.** `switchyard_egress_denied_total{reason}`: `address` (a host
+resolved to, or a socket would have connected to, a denied range),
+`redirect` (the endpoint answered with a redirect, which is never
+followed), `resolve` (no address), and the URL rules (`scheme`, `port`,
+`userinfo`, `host`, `literal_ip`, `url`) at create time or when a stored
+endpoint no longer passes a tightened policy (WARN "the egress policy
+refuses a tenant endpoint's URL"). With `logging.level: debug`, each
+refusal is logged with its reason and the host name (never the address).
+
+**Impact.** The refused connection never happens. A dial-time `address`
+denial means the endpoint's host name resolves into a private, loopback,
+link-local or metadata range, or another denied one: either a tenant
+pointing at its own private network (needs `allow_cidrs`, below), or an
+attempt to reach the operator's network through the gateway (a DNS name
+that rebinds between the create-time check and the request). Treat
+repeated ones from one tenant as the latter until shown otherwise.
+
+**What to do.** Find the endpoint from the INFO log line (tenant, endpoint, host), or list the
+tenant's endpoints. If the tenant's host legitimately resolves to a
+private range it peers with you, open that range (next section). If not,
+delete the endpoint and talk to the tenant; with `allow_hosts`, restrict
+tenants to the host names you expect (`*.openai.azure.com`). Never answer
+by adding the cluster's own ranges to `allow_cidrs`.
+
+## Opening a VPC range for tenant endpoints
+
+Some tenants reach their endpoints over a peered network or a private link
+whose addresses are private (RFC 1918). The egress policy denies every
+private range by default; `control_plane.endpoints.egress.allow_cidrs`
+opens one:
+
+1. Get the exact range the tenant's endpoints use (its peered VPC or
+   private-link subnet, such as `10.200.0.0/16`): the smallest prefix that
+   covers it. Validation refuses anything broader than /8 (IPv4) or /32
+   (IPv6), and the metadata and link-local addresses (169.254.0.0/16,
+   `fe80::/10`, `fd00:ec2::254`, 100.100.100.200, 192.0.0.192) stay denied
+   whatever you open. Never a range that holds your own services, nodes, pods,
+   Redis, Postgres, the KMS or the metadata address (`169.254.169.254`):
+   `allow_cidrs` is checked on the dialed address, so a range you open is
+   reachable by every tenant with endpoints.
+2. Add the ranges of your own that overlap it, if any, to `deny_cidrs`:
+   `deny_cidrs` always wins over `allow_cidrs`.
+3. Prefer HTTPS on that network too; `allow_http` lets tenants' keys and
+   prompts travel unencrypted, and is for networks you control.
+4. If tenants should reach only that network, set `allow_hosts` to its
+   host names.
+5. `control_plane.endpoints` is restart-only: roll the replicas. Verify
+   with `PUT …/endpoints/<id>?verify=true` from a tenant there, and watch
+   `switchyard_egress_denied_total{reason="address"}` stop growing.
+6. With a Kubernetes NetworkPolicy restricting egress
+   (`networkPolicy.egress` in the chart), allow that range there as well:
+   the two are independent layers.
+7. On an IPv6-only network whose DNS64/NAT64 uses a network-specific
+   prefix in your own global address space (not `64:ff9b::/96`), list that
+   prefix in `deny_cidrs`: the policy reads it as ordinary global unicast,
+   so through it any tenant name would reach any IPv4 address the
+   translator routes to, private ones included. Each `allow_cidrs` entry
+   is checked for breadth on its own (at most 64 entries of /8 or /32 at
+   most): list only the ranges you mean.
 
 ## KEK rotation and rewrap
 

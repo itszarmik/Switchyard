@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"time"
 
+	"switchyard/internal/egress"
 	"switchyard/internal/schema"
 )
 
@@ -37,6 +38,86 @@ type Options struct {
 	// span upstream (telemetry.tracing.propagate_upstream; see
 	// tracing.Transport). Off, the adapter adds no trace headers.
 	PropagateTrace bool
+	// Egress, when set, is the egress policy every connection of the
+	// adapter passes: a tenant endpoint's (DESIGN §17.3). The adapter then
+	// uses the policy's guarded transport (no proxy from the environment,
+	// each dialed address checked, response headers capped) instead of
+	// its own, and its redirects are refused and counted. Operator
+	// providers leave it nil.
+	Egress *egress.Policy
+	// EgressOptions are the guarded transport's limits with Egress: the
+	// most connections to the endpoint, the most bytes of one response
+	// (streams included) and the attributes its denial log lines carry.
+	EgressOptions egress.TransportOptions
+	// Header, when set, is added to every request the adapter sends (the
+	// gateway's loop-protection hop header to tenant endpoints).
+	Header http.Header
+	// Auth, when set, is how the adapter sends its key instead of its
+	// wire's own header: AuthBearer, AuthAPIKey, AuthXAPIKey,
+	// AuthXGoogAPIKey or AuthNone (no key at all). Operator providers
+	// leave it empty.
+	Auth string
+}
+
+// Auth modes (Options.Auth): the header that carries the key.
+const (
+	AuthBearer      = "bearer"         // Authorization: Bearer <key>
+	AuthAPIKey      = "api-key"        // api-key: <key> (Azure OpenAI)
+	AuthXAPIKey     = "x-api-key"      // x-api-key: <key> (Anthropic)
+	AuthXGoogAPIKey = "x-goog-api-key" //nolint:gosec // G101: a header name, not a credential
+	AuthNone        = "none"           // no key
+)
+
+// AuthHeader returns the header that carries the key, and the prefix of
+// its value, for o.Auth on a wire whose own header is native with
+// nativePrefix; name "" sends no key.
+func (o Options) AuthHeader(native, nativePrefix string) (name, prefix string) {
+	switch o.Auth {
+	case "":
+		return native, nativePrefix
+	case AuthBearer:
+		return "Authorization", "Bearer "
+	case AuthAPIKey:
+		return "Api-Key", ""
+	case AuthXAPIKey:
+		return "X-Api-Key", ""
+	case AuthXGoogAPIKey:
+		return "X-Goog-Api-Key", ""
+	}
+	return "", "" // AuthNone, and anything validation refuses
+}
+
+// Transport returns the transport an adapter uses: the egress policy's
+// guarded one, with connect bounding the resolution, dialing and the TLS
+// handshake and o.EgressOptions' limits, when o.Egress is set, else def.
+func (o Options) Transport(def *http.Transport, connect time.Duration) http.RoundTripper {
+	if o.Egress != nil {
+		return o.Egress.RoundTripper(connect, o.EgressOptions)
+	}
+	return def
+}
+
+// AddHeader adds every value of extra to h.
+func AddHeader(h, extra http.Header) {
+	for k, vs := range extra {
+		for _, v := range vs {
+			h.Add(k, v)
+		}
+	}
+}
+
+// CheckRedirect is an adapter's redirect policy: no redirect is ever
+// followed; with o.Egress, each one is counted as an egress refusal.
+func (o Options) CheckRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// RedirectPolicy returns the http.Client.CheckRedirect of an adapter.
+func (o Options) RedirectPolicy() func(*http.Request, []*http.Request) error {
+	if o.Egress != nil {
+		return o.Egress.CheckRedirect
+	}
+	return o.CheckRedirect
 }
 
 // Request is one upstream call.
@@ -417,6 +498,10 @@ type Error struct {
 	// KindAuth failure then tells the tenant its key was refused, rather
 	// than blaming the gateway's.
 	TenantKey bool
+	// Keyless is set with TenantKey when the attempt went to a tenant's
+	// own endpoint that takes no key (auth none): the refusal is the
+	// endpoint's access rules, not a key to replace.
+	Keyless bool
 }
 
 // MayHaveBilled reports whether the failed upstream call err may have

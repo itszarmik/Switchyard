@@ -58,6 +58,10 @@ const defaultTTFT = 1000 * time.Millisecond
 // the bar on paper is not excluded by 1e-16.
 const qualityEpsilon = 1e-9
 
+// ReasonTenantEndpointsDenied excludes a tenant endpoint's deployment
+// under a policy with tenant_endpoints: deny.
+const ReasonTenantEndpointsDenied = "denied by policy (tenant_endpoints: deny)"
+
 // Plan lengths: the default and the most routing.fallback.max_deployments
 // allows.
 const (
@@ -71,7 +75,81 @@ type Router struct {
 	maxPlan int
 	deps    []dep          // every deployment, in catalog order
 	byID    map[string]int // index into deps
+	// routed is how many deployments, from the first, auto and equivalent
+	// requests route across: all of them but on a tenant overlay's view,
+	// whose tenant-only models are reachable by name only.
+	routed int
+	// base, on a tenant overlay's view, is the Router it extends: its
+	// deployments come first (indices below len(base.deps)), and deps and
+	// byID hold only the tenant's, so that an overlay never copies the
+	// catalog (P17 review C4).
+	base *Router
 }
+
+// dep returns deployment i of r's view.
+func (r *Router) dep(i int) *dep {
+	if r.base != nil {
+		if n := len(r.base.deps); i >= n {
+			return &r.deps[i-n]
+		}
+		return &r.base.deps[i]
+	}
+	return &r.deps[i]
+}
+
+// index returns the index of deployment id in r's view.
+func (r *Router) index(id string) (int, bool) {
+	if r.base != nil {
+		if i, ok := r.base.byID[id]; ok {
+			return i, true
+		}
+	}
+	i, ok := r.byID[id]
+	return i, ok
+}
+
+// Overlay is a tenant's own deployments (its endpoints', DESIGN §17.3)
+// joined to a Router's for that tenant's requests: Decide routes an Input
+// with the Overlay as if its deployments were in the catalog. It is built
+// once per change of the tenant's endpoints and per Router (a snapshot),
+// never per request, and is immutable.
+type Overlay struct {
+	base *Router
+	view Router
+}
+
+// NewOverlay returns r joined with extra, the tenant's deployments, whose
+// ids must differ from the catalog's: those that serve a catalog model
+// (routed) take part in auto and equivalent routing, the others only in
+// requests that name their model. handles supplies each one's health and
+// concurrency handles; nil ones count as healthy and unlimited.
+func (r *Router) NewOverlay(routed, named []*catalog.Deployment, handles func(*catalog.Deployment) (*health.Deployment, *health.Provider)) *Overlay {
+	o := &Overlay{base: r, view: Router{cat: r.cat, maxPlan: r.maxPlan, base: r}}
+	o.view.deps = make([]dep, 0, len(routed)+len(named))
+	o.view.byID = make(map[string]int, len(routed)+len(named))
+	add := func(d *catalog.Deployment) {
+		if _, dup := o.view.index(d.ID); dup {
+			return
+		}
+		x := newDep(d)
+		if handles != nil {
+			x.health, x.provider = handles(d)
+		}
+		o.view.byID[d.ID] = len(r.deps) + len(o.view.deps)
+		o.view.deps = append(o.view.deps, x)
+	}
+	for _, d := range routed {
+		add(d)
+	}
+	o.view.routed = len(r.deps) + len(o.view.deps)
+	for _, d := range named {
+		add(d)
+	}
+	return o
+}
+
+// Len returns the number of the overlay's own deployments.
+func (o *Overlay) Len() int { return len(o.view.deps) }
 
 // dep is a deployment with what Decide needs precomputed.
 type dep struct {
@@ -120,14 +198,7 @@ func New(cat *catalog.Catalog, tracker health.Registry, cfg config.Routing) *Rou
 	r.maxPlan = min(r.maxPlan, maxPlan)
 	for _, m := range cat.Models() {
 		for _, d := range m.Deployments {
-			x := dep{d: d, chat: m.Type == config.ModelTypeChat}
-			x.inNano, _ = nanoPerMillion(d.Prices.Input)
-			x.outNano, _ = nanoPerMillion(d.Prices.Output)
-			x.cachedNano = priceOr(d.Prices.CachedInput, x.inNano)
-			x.writeNano = priceOr(d.Prices.CacheWrite, x.inNano)
-			x.write1hNano = priceOr(d.Prices.CacheWrite1h, x.writeNano)
-			x.breakpoint = d.CachesAtBreakpoints()
-			x.caching = d.ProviderType == providerAnthropic && d.Capabilities.Has(schema.CapPromptCaching)
+			x := newDep(d)
 			if tracker != nil {
 				x.health = tracker.Deployment(d.ID, d.Provider,
 					health.LatencyHint{TTFT: d.LatencyHint.TTFT, TokensPerSec: d.LatencyHint.TokensPerSec})
@@ -137,7 +208,21 @@ func New(cat *catalog.Catalog, tracker health.Registry, cfg config.Routing) *Rou
 			r.deps = append(r.deps, x)
 		}
 	}
+	r.routed = len(r.deps)
 	return r
+}
+
+// newDep returns d with what Decide needs precomputed, but its handles.
+func newDep(d *catalog.Deployment) dep {
+	x := dep{d: d, chat: d.Model.Type == config.ModelTypeChat}
+	x.inNano, _ = nanoPerMillion(d.Prices.Input)
+	x.outNano, _ = nanoPerMillion(d.Prices.Output)
+	x.cachedNano = priceOr(d.Prices.CachedInput, x.inNano)
+	x.writeNano = priceOr(d.Prices.CacheWrite, x.inNano)
+	x.write1hNano = priceOr(d.Prices.CacheWrite1h, x.writeNano)
+	x.breakpoint = d.CachesAtBreakpoints()
+	x.caching = d.ProviderType == providerAnthropic && d.Capabilities.Has(schema.CapPromptCaching)
+	return x
 }
 
 // ExtraCapabilities are capabilities a candidate has for one request
@@ -217,6 +302,14 @@ type Input struct {
 	// pessimistic estimate of the remaining-budget cap uses, so that the
 	// two agree. 0 means EstOut, for inputs built without a gateway.
 	BudgetOut int64
+	// Overlay, when set, joins a tenant's own deployments to the
+	// catalog's for this request (see Overlay). One built over another
+	// Router is ignored.
+	Overlay *Overlay
+	// NoSubstitution routes a concrete model across its own deployments
+	// only, whatever the policy's substitution (a tenant-only model,
+	// which has no quality prior to compare with others).
+	NoSubstitution bool
 	// ClientBreakpoints reports that the request carries the client's
 	// cache_control markers, which go to every deployment that caches at
 	// breakpoints (catalog.Deployment.CachesAtBreakpoints);
@@ -328,13 +421,16 @@ type state struct {
 // answers 400 no_eligible_model). When candidates pass every hard filter
 // but health, the decision is Unhealthy and the error nil.
 func (r *Router) Decide(in Input) (Decision, error) {
+	if o := in.Overlay; o != nil && o.base == r {
+		r = &o.view
+	}
 	pol := &in.Policy
 	mode := ModeAuto
 	switch {
 	case in.Auto:
 	case in.Resolution.Model == nil:
 		return Decision{}, errors.New("router: a concrete request needs a catalog resolution")
-	case !in.Resolution.Pinned && pol.Substitution == policy.SubstitutionEquivalent:
+	case !in.Resolution.Pinned && !in.NoSubstitution && pol.Substitution == policy.SubstitutionEquivalent:
 		mode = ModeEquivalent
 	default:
 		mode = ModePinned
@@ -345,14 +441,14 @@ func (r *Router) Decide(in Input) (Decision, error) {
 	if mode == ModePinned {
 		cands = make([]state, 0, len(in.Resolution.Candidates))
 		for _, d := range in.Resolution.Candidates {
-			i, ok := r.byID[d.ID]
+			i, ok := r.index(d.ID)
 			if !ok {
 				return Decision{}, fmt.Errorf("router: deployment %q is not in the catalog", d.ID)
 			}
 			cands = append(cands, state{dep: i})
 		}
 	} else {
-		cands = make([]state, len(r.deps))
+		cands = make([]state, r.routed)
 		for i := range cands {
 			cands[i].dep = i
 		}
@@ -383,7 +479,7 @@ func (r *Router) Decide(in Input) (Decision, error) {
 	survivors := make([]*catalog.Deployment, 0, len(cands))
 	for k := range cands {
 		c := &cands[k]
-		x := &r.deps[c.dep]
+		x := r.dep(c.dep)
 		c.tier = tier(pol.Prefer, x.d.ID)
 		if in.Keep != nil {
 			c.reason = in.Keep(x.d)
@@ -418,7 +514,7 @@ func (r *Router) Decide(in Input) (Decision, error) {
 	// In auto and equivalent mode a candidate's position is its
 	// deployment's index; a pinned request has few candidates.
 	pos := func(id string) *state {
-		i := r.byID[id]
+		i, _ := r.index(id)
 		if mode != ModePinned {
 			return &cands[i]
 		}
@@ -476,7 +572,7 @@ func (r *Router) Decide(in Input) (Decision, error) {
 		if !c.hard {
 			continue
 		}
-		x := &r.deps[c.dep]
+		x := r.dep(c.dep)
 		for _, cp := range caps {
 			cost := c.cost
 			if cp.budget {
@@ -740,6 +836,9 @@ func (r *Router) policyReason(x *dep, pol *policy.Effective) string {
 // are never routed across models.
 func PolicyReason(pol *policy.Effective, d *catalog.Deployment) string {
 	id := d.ID
+	if pol.NoTenantEndpoints && d.TenantOwned() {
+		return ReasonTenantEndpointsDenied
+	}
 	for _, g := range pol.Deny {
 		if match(g, id) {
 			return "denied by policy (deny " + strconv.Quote(g) + ")"
@@ -765,7 +864,13 @@ func PolicyReason(pol *policy.Effective, d *catalog.Deployment) string {
 }
 
 // match reports whether glob matches id. A malformed glob, which
-// validation rejects, matches nothing.
+// validation rejects, matches nothing. Every deployment id, the catalog's
+// and tenants', follows path.Match: '*' never crosses a '/' (P17 review
+// B22: one semantics, so an allow or deny list treats a model alike
+// whoever serves it). Tenant-only model names cannot contain '/', so
+// "*@~*" covers every tenant-only deployment; a served catalog model with
+// a '/' in its id needs "*/*@~*", as its catalog deployments need
+// "*/*@<provider>". tenant_endpoints: deny is the complete switch.
 func match(glob, id string) bool {
 	ok, err := path.Match(glob, id)
 	return err == nil && ok
@@ -895,7 +1000,7 @@ func softReason(c *state, okQ bool, bar float64, maxTTFT time.Duration) string {
 // costOrder orders a before b by estimated cost: a known price before an
 // unknown one, then the lower cost.
 func (r *Router) costOrder(a, b *state) int {
-	ka, kb := r.deps[a.dep].d.Pricing.Known, r.deps[b.dep].d.Pricing.Known
+	ka, kb := r.dep(a.dep).d.Pricing.Known, r.dep(b.dep).d.Pricing.Known
 	switch {
 	case ka != kb && ka:
 		return -1
@@ -933,7 +1038,7 @@ func (r *Router) explainCandidates(exp *Explanation, cands []state, extra *Extra
 	exp.Candidates = make([]CandidateInfo, len(cands))
 	for k := range cands {
 		c := &cands[k]
-		x := &r.deps[c.dep]
+		x := r.dep(c.dep)
 		info := CandidateInfo{
 			Deployment: x.d.ID,
 			Model:      x.d.Model.ID,
@@ -986,7 +1091,7 @@ func (r *Router) noEligible(in Input, cands []state) error {
 	}
 	e := &catalog.NoEligibleError{Model: name, Exclusions: make([]catalog.Exclusion, len(cands))}
 	for k := range cands {
-		e.Exclusions[k] = catalog.Exclusion{Deployment: r.deps[cands[k].dep].d.ID, Reason: cands[k].reason}
+		e.Exclusions[k] = catalog.Exclusion{Deployment: r.dep(cands[k].dep).d.ID, Reason: cands[k].reason}
 	}
 	return e
 }

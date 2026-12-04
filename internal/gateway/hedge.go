@@ -132,16 +132,16 @@ func (g *snapshot) planHedge(rec *record, i int) (hedgePlan, bool) {
 	pol := rec.route.eff.Hedging
 	e := &rec.plan.entries[i]
 	if rec.sideEffects {
-		g.metrics.hedges.WithLabelValues(e.d.ID, hedgeSkippedTools).Inc()
+		g.metrics.hedges.WithLabelValues(deploymentLabel(e.d), hedgeSkippedTools).Inc()
 		return hedgePlan{}, false
 	}
 	if i+1 >= len(rec.plan.entries) {
-		g.metrics.hedges.WithLabelValues(e.d.ID, hedgeSkippedNoCandidate).Inc()
+		g.metrics.hedges.WithLabelValues(deploymentLabel(e.d), hedgeSkippedNoCandidate).Inc()
 		return hedgePlan{}, false
 	}
 	delay, _, ok := hedgeDelay(pol, e.health, rec.stream, rec.estOut)
 	if !ok {
-		g.metrics.hedges.WithLabelValues(e.d.ID, hedgeSkippedNoEstimate).Inc()
+		g.metrics.hedges.WithLabelValues(deploymentLabel(e.d), hedgeSkippedNoEstimate).Inc()
 		return hedgePlan{}, false
 	}
 	if ka := g.routing.StreamKeepalive.Std(); rec.stream && ka > 0 {
@@ -150,7 +150,7 @@ func (g *snapshot) planHedge(rec *record, i int) (hedgePlan, bool) {
 			due = rec.start.Add(ka)
 		}
 		if !time.Now().Add(delay).Before(due) {
-			g.metrics.hedges.WithLabelValues(e.d.ID, hedgeSkippedKeepalive).Inc()
+			g.metrics.hedges.WithLabelValues(deploymentLabel(e.d), hedgeSkippedKeepalive).Inc()
 			return hedgePlan{}, false
 		}
 	}
@@ -215,7 +215,7 @@ func hedgeCandidate(p *plan, primary int, fits func(*planEntry) bool, byok *byok
 		switch {
 		case e.health.SkipFor(byok.usesTenantKey(e.d)) != "":
 			why = hedgeSkippedBreaker
-		case e.prov.IsSaturated():
+		case e.saturated():
 			why = hedgeSkippedSaturated
 		case fits != nil && !fits(e):
 			why = hedgeSkippedCost
@@ -340,7 +340,7 @@ func (l *lane) lose() {
 		ttft = l.wait
 	}
 	l.cancel()
-	l.e.prov.Release()
+	l.e.release()
 	l.e.health.Cancel(l.adm, ttft, l.st.isStream())
 }
 
@@ -411,7 +411,7 @@ func (g *snapshot) race(ctx context.Context, ex Exchange, rec *record, stage sta
 	r := &hedgeRace{g: g, ctx: ctx, ex: ex, rec: rec, h: h, st: *st, results: make(chan *lane, 2), start: time.Now()}
 	defer func() { *st = r.st }()
 	primary := &rec.plan.entries[h.primary]
-	g.metrics.hedgeDelay.WithLabelValues(primary.d.ID).Observe(h.delay.Seconds())
+	g.metrics.hedgeDelay.WithLabelValues(deploymentLabel(primary.d)).Observe(h.delay.Seconds())
 	r.launch(stage, lanePrimary, h.primary, adm)
 
 	hedgeTimer := time.NewTimer(h.delay)
@@ -585,7 +585,7 @@ func (r *hedgeRace) fail(l *lane) attempt {
 		a = attempt{kind: outcome(l.err), err: l.err}
 	}
 	rec.startAttempt(l.e.health, l.adm)
-	l.e.prov.Release()
+	l.e.release()
 	l.cancel()
 	if !rec.served && l.sent.Load() && rec.noteBilled(l.e.d, a) {
 		if l.id == laneHedge {
@@ -632,7 +632,7 @@ func (r *hedgeRace) serve(w *lane) attempt {
 	served := false
 	defer func() {
 		if !served {
-			w.e.prov.Release()
+			w.e.release()
 			w.cancel()
 			rec.reportHealth(health.Result{Kind: providers.KindCanceled})
 			w.span.End()
@@ -645,7 +645,7 @@ func (r *hedgeRace) serve(w *lane) attempt {
 		a = g.responseAttempt(r.ex, rec, r.start, w.resp, nil, info, w.st.conv)
 	}
 	served = true
-	w.e.prov.Release()
+	w.e.release()
 	w.cancel()
 	g.recordAttempt(r.ctx, rec, w.e, a, w.startedAt, time.Since(w.start), r.chainOutcome(w, ""))
 	r.endSpan(w, a)
@@ -693,7 +693,7 @@ func (r *hedgeRace) recordLate(l *lane) {
 		_ = l.s.Close()
 	}
 	l.cancel()
-	l.e.prov.Release()
+	l.e.release()
 	kind := outcome(l.err)
 	res := health.Result{Kind: kind, Stream: l.st.isStream()}
 	if r.ctx.Err() != nil && (kind == providers.KindTimeout || kind == providers.KindTransport) {
@@ -714,8 +714,8 @@ func (r *hedgeRace) recordLate(l *lane) {
 			r.rec.billed = append(r.rec.billed, billedAttempt{d: d, tokens: t, cost: c})
 		}
 	}
-	g.metrics.upstreamRequests.WithLabelValues(d.Provider, d.Model.ID, string(kind), r.rec.byok.keyLabel(d.Provider)).Inc()
-	g.metrics.upstreamDuration.WithLabelValues(d.Provider, d.Model.ID).Observe(time.Since(l.start).Seconds())
+	g.metrics.upstreamRequests.WithLabelValues(providerLabel(d.Provider), modelLabel(d), string(kind), r.rec.byok.keyLabel(d.Provider)).Inc()
+	g.metrics.upstreamDuration.WithLabelValues(providerLabel(d.Provider), modelLabel(d)).Observe(time.Since(l.start).Seconds())
 	r.rec.addChain(d.ID, r.chainOutcome(l, string(kind)))
 	r.endSpan(l, attempt{kind: kind, err: l.err})
 }
@@ -732,8 +732,8 @@ func (r *hedgeRace) recordLoser(l *lane) {
 	g, rec := r.g, r.rec
 	d := l.e.d
 	dur := time.Since(l.start)
-	g.metrics.upstreamRequests.WithLabelValues(d.Provider, d.Model.ID, string(providers.KindCanceled), rec.byok.keyLabel(d.Provider)).Inc()
-	g.metrics.upstreamDuration.WithLabelValues(d.Provider, d.Model.ID).Observe(dur.Seconds())
+	g.metrics.upstreamRequests.WithLabelValues(providerLabel(d.Provider), modelLabel(d), string(providers.KindCanceled), rec.byok.keyLabel(d.Provider)).Inc()
+	g.metrics.upstreamDuration.WithLabelValues(providerLabel(d.Provider), modelLabel(d)).Observe(dur.Seconds())
 	rec.addChain(d.ID, r.chainOutcome(l, string(providers.KindCanceled)))
 	if l.sent.Load() {
 		rec.chargeLoser(d, loserUsage(l))
@@ -804,7 +804,7 @@ func (r *hedgeRace) outcome(l *lane) string {
 // keep-alive cut it (counted then).
 func (r *hedgeRace) finish(outcome string) {
 	if r.launched && !r.cut {
-		r.g.metrics.hedges.WithLabelValues(r.lanes[0].e.d.ID, outcome).Inc()
+		r.g.metrics.hedges.WithLabelValues(deploymentLabel(r.lanes[0].e.d), outcome).Inc()
 	}
 }
 
@@ -866,7 +866,7 @@ func (r *hedgeRace) tryHedge(stage stageFunc) {
 		return
 	}
 	pol := r.h.pol
-	count := func(outcome string) { g.metrics.hedges.WithLabelValues(p.e.d.ID, outcome).Inc() }
+	count := func(outcome string) { g.metrics.hedges.WithLabelValues(deploymentLabel(p.e.d), outcome).Inc() }
 	if !p.e.health.CanHedge(pol.BudgetRatio) {
 		count(hedgeSkippedBudget)
 		return
@@ -878,13 +878,13 @@ func (r *hedgeRace) tryHedge(stage stageFunc) {
 	}
 	e := &rec.plan.entries[j]
 	est := g.estimate(rec, e.d)
-	if !e.prov.Acquire() {
+	if e.acquire() != "" {
 		count(hedgeSkippedSaturated)
 		return
 	}
 	adm, why := e.health.AdmitFor(false, rec.byok.usesTenantKey(e.d))
 	if why != "" {
-		e.prov.Release()
+		e.release()
 		count(hedgeSkippedBreaker)
 		return
 	}
@@ -893,7 +893,7 @@ func (r *hedgeRace) tryHedge(stage stageFunc) {
 	// so that nothing is reserved for a hedge that does not start; a
 	// refused reservation gives the hedge back.
 	if !p.e.health.TryHedge(pol.BudgetRatio) {
-		e.prov.Release()
+		e.release()
 		e.health.Done(adm, neutral)
 		count(hedgeSkippedBudget)
 		return
@@ -904,7 +904,7 @@ func (r *hedgeRace) tryHedge(stage stageFunc) {
 	// never holds it.
 	if rec.byok.claim(e.d) != "" {
 		p.e.health.ReturnHedge()
-		e.prov.Release()
+		e.release()
 		e.health.Done(adm, neutral)
 		count(hedgeSkippedBreaker)
 		return
@@ -913,7 +913,7 @@ func (r *hedgeRace) tryHedge(stage stageFunc) {
 	if !ok {
 		rec.byok.unclaim(e.d)
 		p.e.health.ReturnHedge()
-		e.prov.Release()
+		e.release()
 		e.health.Done(adm, neutral)
 		count(hedgeSkippedSpend)
 		return
@@ -984,7 +984,7 @@ func (r *hedgeRace) keepalive() bool {
 	if o := r.other(keep); o != nil && !o.ended {
 		o.cancel()
 		r.cut = true
-		r.g.metrics.hedges.WithLabelValues(r.lanes[0].e.d.ID, hedgeCutKeepalive).Inc()
+		r.g.metrics.hedges.WithLabelValues(deploymentLabel(r.lanes[0].e.d), hedgeCutKeepalive).Inc()
 	}
 	r.committed = keep
 	info := &rec.info

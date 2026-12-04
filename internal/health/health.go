@@ -12,6 +12,7 @@
 package health
 
 import (
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
@@ -207,6 +208,28 @@ func (t *Tracker) Provider(id string, maxConcurrency int) *Provider {
 	return p
 }
 
+// Detached returns a new deployment handle that the Tracker does not
+// register: it shares the Tracker's settings, clock and observer, but
+// Deployment, Snapshot and the metrics' health collector never see it,
+// and its state is gone once its owner drops it. Tenant endpoints'
+// deployments (DESIGN §17.3) use such handles, so that deleting an
+// endpoint forgets its health. id is what the observer is told, so it
+// must not be a tenant-chosen string.
+func (t *Tracker) Detached(id, provider string, hint LatencyHint) *Deployment {
+	d := t.newDeployment(id, provider)
+	d.set(provider, hint)
+	return d
+}
+
+// DetachedProvider returns a new concurrency handle that the Tracker
+// does not register, with the limit maxConcurrency (0 for unlimited); id
+// is what the observer is told when it turns a request away.
+func (t *Tracker) DetachedProvider(id string, maxConcurrency int) *Provider {
+	p := &Provider{id: id, t: t}
+	p.max.Store(int64(maxConcurrency))
+	return p
+}
+
 // Registry hands out deployment and provider handles. *Tracker registers
 // them, and applies their settings, at once; *Batch defers both to Apply.
 type Registry interface {
@@ -303,7 +326,36 @@ type Provider struct {
 	t        *Tracker
 	max      atomic.Int64
 	inFlight atomic.Int64
+	// onIdle, when set, runs once, when a Release brings the count to 0
+	// (see OnIdle).
+	onIdle atomic.Pointer[func()]
+	// overReleased counts Releases with nothing in flight (see Release);
+	// warned is set once one was logged.
+	overReleased atomic.Int64
+	warned       atomic.Bool
 }
+
+// OnIdle arms f to run once, when a Release brings the handle's count to
+// 0, or at once when it is 0 already. Its owner uses it to drop a retired
+// handle only after its last attempt ended; DisarmIdle cancels it when
+// the handle is taken into use again.
+func (p *Provider) OnIdle(f func()) {
+	fp := &f
+	p.onIdle.Store(fp)
+	if p.inFlight.Load() == 0 && p.onIdle.CompareAndSwap(fp, nil) {
+		f()
+	}
+}
+
+// DisarmIdle cancels a pending OnIdle callback.
+func (p *Provider) DisarmIdle() {
+	if p.onIdle.Load() != nil {
+		p.onIdle.Store(nil)
+	}
+}
+
+// OverReleased returns how many Releases found nothing in flight.
+func (p *Provider) OverReleased() int64 { return p.overReleased.Load() }
 
 // Max returns the concurrency limit, 0 for unlimited.
 func (p *Provider) Max() int { return int(p.max.Load()) }
@@ -335,8 +387,34 @@ func (p *Provider) Acquire() bool {
 	}
 }
 
-// Release returns a slot taken by Acquire.
-func (p *Provider) Release() { p.inFlight.Add(-1) }
+// SetMax sets the concurrency limit; 0 means unlimited. Slots already
+// taken stay taken.
+func (p *Provider) SetMax(n int) { p.max.Store(int64(max(n, 0))) }
+
+// Release returns a slot taken by Acquire. A Release with nothing in
+// flight, a bug of its caller, never takes the count below zero (which
+// would lift the limit): it is ignored, counted (OverReleased) and logged
+// at WARN, once per handle.
+func (p *Provider) Release() {
+	for {
+		n := p.inFlight.Load()
+		if n <= 0 {
+			p.overReleased.Add(1)
+			if p.warned.CompareAndSwap(false, true) {
+				slog.Warn("health: a concurrency slot was released with none in flight; ignored", "handle", p.id)
+			}
+			return
+		}
+		if p.inFlight.CompareAndSwap(n, n-1) {
+			if n == 1 {
+				if f := p.onIdle.Swap(nil); f != nil {
+					(*f)()
+				}
+			}
+			return
+		}
+	}
+}
 
 // Scope says which of a deployment's two circuits a transition is of.
 type Scope int

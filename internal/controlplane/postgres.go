@@ -37,8 +37,8 @@ const (
 // errNoChange rolls back a write that has nothing to change.
 var errNoChange = errors.New("controlplane: no change")
 
-// PostgresStore is the Store in Postgres: the cp_tenants and cp_keys tables
-// of migration 0005, in the first schema of the connection's search_path.
+// PostgresStore is the Store in Postgres: the cp_* tables of migrations
+// 0005, 0007 and 0008, in the first schema of the connection's search_path.
 // It also implements Listener, with a connection of its own. It is safe
 // for concurrent use.
 type PostgresStore struct {
@@ -85,7 +85,7 @@ func dbErr(op string, err error) error {
 		switch pgErr.ConstraintName {
 		case "cp_keys_hash_key":
 			return ErrDuplicateHash
-		case "cp_keys_pkey", "cp_tenants_pkey", "cp_credentials_pkey", "cp_admin_tokens_pkey":
+		case "cp_keys_pkey", "cp_tenants_pkey", "cp_credentials_pkey", "cp_admin_tokens_pkey", "cp_endpoints_pkey":
 			return ErrDuplicateID
 		case "cp_admin_tokens_hash_key":
 			return ErrDuplicateHash
@@ -216,7 +216,7 @@ func (s *PostgresStore) Changes(ctx context.Context, since int64) (Changes, erro
 		var rowsMax int64
 		if err := tx.QueryRow(ctx, `SELECT greatest(coalesce((SELECT max(version) FROM cp_tenants), 0),
 	coalesce((SELECT max(version) FROM cp_keys), 0), coalesce((SELECT max(version) FROM cp_credentials), 0),
-	coalesce((SELECT max(version) FROM cp_admin_tokens), 0)),
+	coalesce((SELECT max(version) FROM cp_admin_tokens), 0), coalesce((SELECT max(version) FROM cp_endpoints), 0)),
 	(SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM cp_version)`).
 			Scan(&rowsMax, &c.Head); err != nil {
 			return dbErr("read the version", err)
@@ -262,6 +262,13 @@ func (s *PostgresStore) Changes(ctx context.Context, since int64) (Changes, erro
 		if c.AdminTokens, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (AdminToken, error) { return scanAdminToken(r) }); err != nil {
 			return dbErr("read admin tokens", err)
 		}
+		rows, err = tx.Query(ctx, "SELECT "+endpointColumns+" FROM cp_endpoints WHERE "+credWhere, args...)
+		if err != nil {
+			return dbErr("read endpoints", err)
+		}
+		if c.Endpoints, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Endpoint, error) { return scanEndpoint(r) }); err != nil {
+			return dbErr("read endpoints", err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -278,6 +285,9 @@ func (s *PostgresStore) Changes(ctx context.Context, since int64) (Changes, erro
 	}
 	for _, t := range c.AdminTokens {
 		c.Version = max(c.Version, t.Version)
+	}
+	for _, e := range c.Endpoints {
+		c.Version = max(c.Version, e.Version)
 	}
 	return c, nil
 }
@@ -402,6 +412,10 @@ WHERE tenant_id = $1 AND revoked_at IS NULL`, id, v); err != nil {
 		if _, err := tx.Exec(ctx, `UPDATE cp_credentials SET deleted_at = now(), updated_at = now(), version = $2,
 ciphertext = '', nonce = '', wrapped_dek = '' WHERE tenant_id = $1 AND deleted_at IS NULL`, id, v); err != nil {
 			return dbErr("delete the tenant's credentials", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE cp_endpoints SET deleted_at = now(), updated_at = now(), version = $2
+WHERE tenant_id = $1 AND deleted_at IS NULL`, id, v); err != nil {
+			return dbErr("delete the tenant's endpoints", err)
 		}
 		return nil
 	})

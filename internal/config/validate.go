@@ -135,6 +135,7 @@ func (st *loadState) validate(c *Config) {
 	st.validateControlPlane(c)
 	st.validateTenantCredentials(c)
 	st.validateCredentials(c)
+	st.validateEndpoints(c)
 	st.checkLiteralSecrets(c)
 }
 
@@ -375,6 +376,9 @@ func (st *loadState) validateProviders(ps []Provider) map[string]string {
 		p := &ps[i]
 		base := indexPath("providers", i)
 		st.checkID(base+".id", "provider", p.ID, first)
+		if ReservedMetricLabel(p.ID) {
+			st.errorAt(base+".id", "is reserved: the metrics label tenants' own endpoints with it")
+		}
 		st.checkOneOf(base+".type", p.Type, "openai", "anthropic", "gemini")
 		st.checkBaseURL(base+".base_url", p.BaseURL)
 		st.checkTags(base+".tags", p.Tags)

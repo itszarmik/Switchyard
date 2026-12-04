@@ -27,7 +27,7 @@ defaults, then the file and its includes, then the environment overrides
 
 **Reload.** SIGHUP or `POST /admin/v1/reload` applies a changed file
 without a restart, except for these keys and everything under them, which
-are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `prompt_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`, `control_plane.enabled`, `control_plane.credentials`. So do the
+are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `prompt_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`, `control_plane.enabled`, `control_plane.credentials`, `control_plane.endpoints`. So do the
 features a reload turns on that are built only at startup: the semantic
 cache (`policies[].cache.semantic`), shadow sampling
 (`policies[].shadow.sample_rate`) and, with `storage.mode: redis`, a
@@ -132,7 +132,7 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `providers[].tags` | list of strings | - | `tags` are matched by policies, e.g. self_hosted, zdr, region_eu. |
 | `providers[].max_concurrency` | integer | - | `max_concurrency` caps in-flight requests per replica; 0 means unlimited. |
 | `providers[].forward_headers` | list of strings | - | `forward_headers` lists client headers that may be forwarded upstream. Authorization and Cookie can never be forwarded. |
-| `providers[].timeouts` | object | - | ProviderTimeouts bound each upstream call. |
+| `providers[].timeouts` | object | - | `timeouts` are an endpoint's default timeouts and the most it may set (each at most the operator's value). Defaults: connect 5s, first_token 30s, idle 60s, total 10m. |
 | `providers[].timeouts.connect` | duration | `5s` | `connect` bounds TCP and TLS connection setup. Default 5s. |
 | `providers[].timeouts.first_token` | duration | `30s` | `first_token` bounds a stream's wait for its first event. It applies to streams only: a non-streaming response arrives only after the whole generation, so `total` and the request's deadline bound it instead. Default 30s. |
 | `providers[].timeouts.idle` | duration | `60s` | `idle` bounds the gap between streamed chunks, measured only while the gateway waits for the upstream, not while it writes to its client. Default 60s. |
@@ -346,6 +346,7 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `policies[].hedging.min_delay` | duration (optional) | `50ms` | `min_delay` is the shortest delay auto may give, so that a deployment whose answers are all fast is not hedged on noise. 0s sets no floor. Default 50ms. |
 | `policies[].hedging.max_extra_cost_ratio` | number | `1.0` | `max_extra_cost_ratio` caps the hedge's estimated cost at this multiple of the primary's; a pricier hedge candidate is not used. Greater than 0 (set enabled: false to turn hedging off), at most 100. Default 1.0. |
 | `policies[].hedging.budget_ratio` | number | `0.05` | `budget_ratio` caps the hedges started from a deployment at this fraction of its requests over a sliding 10s window (at least one per window), like the retry budget, so that a slow provider never doubles the traffic. In (0, 1] (set enabled: false to turn hedging off). Default 0.05. |
+| `policies[].tenant_endpoints` | string | `allow` | `tenant_endpoints` is allow or deny: whether this policy's traffic may use its tenant's own endpoints (DESIGN §17.3). Default allow. |
 
 ## quality_overrides
 
@@ -471,3 +472,26 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `control_plane.credentials.kms.gcp.insecure_http` | boolean | `false` | `insecure_http` allows an http:// endpoint (or a key file's token_uri) on a host other than loopback; the metadata server is plain http by design and is always allowed. Default false; logged at startup when set. |
 | `control_plane.credentials.cache_ttl` | duration | `10m` | `cache_ttl` is how long a replica keeps a decrypted credential before decrypting it again. While the key management service fails, a cached credential is served for up to one more cache_ttl. Default 10m. |
 | `control_plane.credentials.recheck_interval` | duration | `5m` | `recheck_interval` is how long a credential the provider rejected (401 or 403) stays out of routing before one request may try it again; replacing the credential ends it at once. Default 5m. |
+| `control_plane.credentials.max_concurrency` | object | - | `max_concurrency` is the default and the cap of a database credential's max_concurrency: the most in-flight requests a replica sends with it. A saturated credential's deployments are ineligible for the request (credential_saturated), so routing moves on. |
+| `control_plane.credentials.max_concurrency.default` | integer | applies when the tenant sets none | Default applies when the tenant sets none; 0 means unlimited (up to `max`). |
+| `control_plane.credentials.max_concurrency.max` | integer | is 0 | `max` is the most a tenant may set, and the limit of one that sets none when Default is 0; 0 means no cap. |
+| `control_plane.endpoints` | object | - | `endpoints` configures tenant endpoints (DESIGN §17.3): the database tenants' own provider endpoints, managed through the admin API, and the egress policy every connection to one goes through. Changing it needs a restart. |
+| `control_plane.endpoints.enabled` | boolean | `false` | `enabled` lets tenants create endpoints and routes to them. It needs control_plane.enabled. Default false. |
+| `control_plane.endpoints.max_per_tenant` | integer | `10` | `max_per_tenant` caps a tenant's endpoints. Default 10. |
+| `control_plane.endpoints.max_models` | integer | `20` | `max_models` caps the models of one endpoint. Default 20. |
+| `control_plane.endpoints.max_concurrency` | object | default 32, no cap | `max_concurrency` is the default and the cap of an endpoint's max_concurrency, its in-flight requests per replica. Default: default 32, no cap. |
+| `control_plane.endpoints.max_concurrency.default` | integer | applies when the tenant sets none | Default applies when the tenant sets none; 0 means unlimited (up to `max`). |
+| `control_plane.endpoints.max_concurrency.max` | integer | is 0 | `max` is the most a tenant may set, and the limit of one that sets none when Default is 0; 0 means no cap. |
+| `control_plane.endpoints.max_response_bytes` | byte size | `64MiB` | `max_response_bytes` caps the bytes of one response from a tenant endpoint, a whole stream included (responses are never decompressed); a longer one fails as an upstream error. At least 1MiB. Default 64MiB. |
+| `control_plane.endpoints.loop_id` | string | - | `loop_id`, when set, replaces the control plane's installation id as what the gateway's loop-protection hop id is derived from (the X-Switchyard-Hop header it sends to tenant endpoints, a stable hash, and refuses to receive back). `set` distinct values where separately operated deployments share an installation id: a staging restored from a production backup, or regions sharing one control plane. Empty: derived from the installation id. |
+| `control_plane.endpoints.timeouts` | object | - | `timeouts` are an endpoint's default timeouts and the most it may set (each at most the operator's value). Defaults: connect 5s, first_token 30s, idle 60s, total 10m. |
+| `control_plane.endpoints.timeouts.connect` | duration | `5s` | `connect` bounds TCP and TLS connection setup. Default 5s. |
+| `control_plane.endpoints.timeouts.first_token` | duration | `30s` | `first_token` bounds a stream's wait for its first event. It applies to streams only: a non-streaming response arrives only after the whole generation, so `total` and the request's deadline bound it instead. Default 30s. |
+| `control_plane.endpoints.timeouts.idle` | duration | `60s` | `idle` bounds the gap between streamed chunks, measured only while the gateway waits for the upstream, not while it writes to its client. Default 60s. |
+| `control_plane.endpoints.timeouts.total` | duration | `10m` | `total` bounds the whole upstream call, including the full streamed response. Default 10m. routing.request_timeout bounds the whole request too, so a total longer than it never applies: validation warns, as it does for a first_token or idle longer than total. |
+| `control_plane.endpoints.egress` | object | - | `egress` is the policy that every connection to a tenant endpoint passes (requests, streams and verification). |
+| `control_plane.endpoints.egress.allow_cidrs` | list of strings | - | `allow_cidrs` open holes in the built-in denied ranges, such as a VPC range peered with tenants' networks. They never override `deny_cidrs`. |
+| `control_plane.endpoints.egress.deny_cidrs` | list of strings | - | `deny_cidrs` are denied in addition to the built-in ranges. |
+| `control_plane.endpoints.egress.allow_hosts` | list of strings | - | `allow_hosts`, when set, restricts endpoints to host names matching one of these globs ("*.openai.azure.com"; "*" matches one label or more). Empty allows any public host. |
+| `control_plane.endpoints.egress.allowed_ports` | list of integers | `[443]` | `allowed_ports` are the ports a tenant endpoint may use. Default [443]. |
+| `control_plane.endpoints.egress.allow_http` | boolean | `false` | `allow_http` allows plain http:// endpoints. Default false. |

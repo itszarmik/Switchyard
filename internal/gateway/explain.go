@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"switchyard/internal/catalog"
 	"switchyard/internal/router"
 	"switchyard/internal/schema"
 )
@@ -126,10 +127,13 @@ func (g *snapshot) explain(ctx context.Context, caller *record, header http.Head
 		c := &exp.Candidates[i]
 		if at := strings.LastIndexByte(c.Deployment, '@'); at >= 0 {
 			c.Credential = rec.byok.source(c.Deployment[at+1:])
+			if strings.HasPrefix(c.Deployment[at+1:], catalog.TenantProviderPrefix) {
+				c.Source = sourceTenantEndpoint
+			}
 		}
 	}
 	if rt.eff.Hedging.Enabled {
-		exp.Hedging = g.explainHedge(rt, rr.stream, sideFx)
+		exp.Hedging = g.explainHedge(rt, rec.byok, rr.stream, sideFx)
 	}
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
@@ -151,6 +155,10 @@ type headerOnly struct {
 // Header implements Exchange.
 func (x *headerOnly) Header() http.Header { return x.h }
 
+// sourceTenantEndpoint is an explained candidate's source when it is the
+// caller's own endpoint's deployment.
+const sourceTenantEndpoint = "tenant_endpoint"
+
 // Reasons an explanation gives for not hedging (router.HedgingInfo.Skip).
 const (
 	explainNoCandidate = "no candidate"
@@ -169,13 +177,14 @@ const (
 // delay ends) or no candidate. The budget gates (budget_ratio, the
 // request's budgets) are decided when the delay ends, so they are not
 // shown.
-func (g *snapshot) explainHedge(rt *routed, stream, sideFx bool) *router.HedgingInfo {
+func (g *snapshot) explainHedge(rt *routed, byok *byokState, stream, sideFx bool) *router.HedgingInfo {
 	if len(rt.served.Plan) == 0 {
 		return nil
 	}
 	var p plan
 	for _, c := range rt.served.Plan {
-		p.entries = append(p.entries, planEntry{d: c.Deployment, health: g.deps[c.Deployment.ID], prov: g.provs[c.Deployment.Provider]})
+		h, pv := g.handlesOf(byok, c.Deployment)
+		p.entries = append(p.entries, planEntry{d: c.Deployment, health: h, prov: pv, cred: byok.limiter(c.Deployment)})
 	}
 	rec := &record{}
 	rec.useRoute(rt)

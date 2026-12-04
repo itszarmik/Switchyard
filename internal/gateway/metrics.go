@@ -315,18 +315,22 @@ func (m *metrics) unregister(reg prometheus.Registerer) {
 
 // Transition implements health.Observer.
 func (m *metrics) Transition(deployment string, scope health.Scope, to health.State) {
-	m.transitions.WithLabelValues(deployment, scope.String(), to.String()).Inc()
+	m.transitions.WithLabelValues(deploymentIDLabel(deployment), scope.String(), to.String()).Inc()
 }
 
 // Cooldown implements health.Observer.
-func (m *metrics) Cooldown(deployment string) { m.cooldowns.WithLabelValues(deployment).Inc() }
+func (m *metrics) Cooldown(deployment string) {
+	m.cooldowns.WithLabelValues(deploymentIDLabel(deployment)).Inc()
+}
 
 // Saturated implements health.Observer.
-func (m *metrics) Saturated(provider string) { m.saturated.WithLabelValues(provider).Inc() }
+func (m *metrics) Saturated(provider string) {
+	m.saturated.WithLabelValues(providerLabel(provider)).Inc()
+}
 
 // BudgetExhausted implements health.Observer.
 func (m *metrics) BudgetExhausted(deployment string) {
-	m.budgetExhausted.WithLabelValues(deployment).Inc()
+	m.budgetExhausted.WithLabelValues(deploymentIDLabel(deployment)).Inc()
 }
 
 var (

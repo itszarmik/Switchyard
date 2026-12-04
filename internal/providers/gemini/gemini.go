@@ -114,6 +114,11 @@ type Adapter struct {
 	id     string
 	models string // base_url + "/models"
 	apiKey string
+	// authHeader carries the key, after authPrefix; "" sends none
+	// (providers.Options.Auth).
+	authHeader, authPrefix string
+	// header is added to every request (providers.Options.Header).
+	header http.Header
 	// operatorKey is the provider's configured key on a view made for a
 	// tenant's key (withKey), or "".
 	operatorKey string
@@ -162,7 +167,9 @@ func New(p config.Provider, o providers.Options) (*Adapter, error) {
 		}
 	}
 
+	authHeader, authPrefix := o.AuthHeader(apiKeyHeader, "")
 	return &Adapter{
+		authHeader: authHeader, authPrefix: authPrefix, header: o.Header.Clone(),
 		id:      p.ID,
 		models:  models,
 		apiKey:  p.APIKey.Value(),
@@ -174,11 +181,10 @@ func New(p config.Provider, o providers.Options) (*Adapter, error) {
 		},
 		client: &http.Client{
 			// tracing.Transport returns transport itself unless the trace
-			// context is propagated.
-			Transport: tracing.Transport(transport, o.PropagateTrace),
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			// context is propagated. A tenant endpoint's transport is the
+			// egress policy's (providers.Options.Egress).
+			Transport:     tracing.Transport(o.Transport(transport, connect), o.PropagateTrace),
+			CheckRedirect: o.RedirectPolicy(),
 		},
 		dialer:    dialer,
 		userAgent: "switchyard/" + version.Get().Version,
@@ -385,9 +391,10 @@ func (a *Adapter) do(c *call, req *providers.Request, body []byte, stream bool) 
 		h.Set("Accept", "application/json")
 	}
 	h.Set("User-Agent", a.userAgent)
-	if a.apiKey != "" {
-		h.Set(apiKeyHeader, a.apiKey)
+	if a.apiKey != "" && a.authHeader != "" {
+		h.Set(a.authHeader, a.authPrefix+a.apiKey)
 	}
+	providers.AddHeader(h, a.header)
 
 	resp, err := a.client.Do(httpReq)
 	if err != nil {

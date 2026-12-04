@@ -11,7 +11,8 @@ import (
 
 // ListModels serves GET /v1/models: every catalog model (chat and
 // embedding) in config order, then the virtual models the caller may use,
-// then every alias in name order. The virtual models are "auto" and
+// then every alias in name order, then the caller's tenant's own models
+// (tenant endpoints) in name order. The virtual models are "auto" and
 // "auto:<profile>" for each profile the caller's policy lets it select;
 // a policy without a baseline_model allows none. The caller is the
 // principal the auth middleware stored in ctx, or the default policy's
@@ -20,9 +21,9 @@ func (g *snapshot) ListModels(ctx context.Context) []Model {
 	models := g.catalog.Models()
 	aliases := g.catalog.Aliases()
 	var virtual []string
-	tenant, keyID := config.Tenant{}, ""
+	tenant, keyID, tenantID := config.Tenant{}, "", ""
 	if p, ok := auth.FromContext(ctx); ok {
-		keyID = p.KeyID
+		keyID, tenantID = p.KeyID, p.TenantID
 		if p.Tenant == nil {
 			p, _ = g.directory().Caller(p.TenantID, p.KeyID)
 		}
@@ -45,6 +46,23 @@ func (g *snapshot) ListModels(ctx context.Context) []Model {
 	}
 	for _, name := range slices.Sorted(maps.Keys(aliases)) {
 		out = append(out, Model{ID: name, Created: g.created})
+	}
+	// The caller's own tenant-only models (DESIGN §17.3), never another
+	// tenant's; one that has the name of a catalog model or alias is
+	// listed once.
+	// A policy with tenant_endpoints: deny hides them.
+	if tenantID == "" || !g.policy.TenantEndpointsAllowed(tenant, keyID) {
+		return out
+	}
+	if ov := g.overlay(tenantID); ov != nil {
+		for _, name := range slices.Sorted(maps.Keys(ov.models)) {
+			if _, alias := aliases[name]; alias {
+				continue // listed already
+			}
+			if _, err := g.catalog.Resolve(name); err != nil {
+				out = append(out, Model{ID: name, Created: g.created})
+			}
+		}
 	}
 	return out
 }

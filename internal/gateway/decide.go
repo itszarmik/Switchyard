@@ -130,6 +130,8 @@ type routed struct {
 	reason string
 	// pc is the request's prompt-cache state (see lookupAffinity).
 	pc promptState
+	// ov is the caller's tenant overlay (DESIGN §17.3), or nil.
+	ov *tenantOverlay
 }
 
 // observe reports whether the request runs in observe mode.
@@ -162,14 +164,27 @@ func (g *snapshot) route(ctx context.Context, endpoint string, rr *routeRequest,
 func (g *snapshot) routePolicy(endpoint string, rr *routeRequest, rt *routed) (*routed, policy.Request, *Error) {
 	*rt = routed{}
 	rt.served = &rt.full
+	rt.ov = rr.byok.overlay()
+	if rt.ov != nil && !g.policy.TenantEndpointsAllowed(*rr.caller, rr.keyID) {
+		// tenant_endpoints: deny leaves the tenant's endpoints out of
+		// routing entirely: its own model names capture nothing, as
+		// /v1/models lists none (P17 review B31).
+		rt.ov = nil
+	}
 	target, virtual := g.catalog.VirtualTarget(rr.model)
+	if _, own := rt.ov.resolve(rr.model); own {
+		// The caller tenant's own models and deployments come first: an
+		// operator alias of that name (to auto, say) never takes it over
+		// for the tenant (P17 review B21).
+		virtual = false
+	}
 	if virtual {
 		rt.auto, rt.requested = true, target
 		if target != rr.model {
 			rt.alias = rr.model
 		}
 	} else {
-		res, e := g.resolve(rr.model, endpoint, chatType)
+		res, e := g.resolveFor(rt.ov, rr.model, endpoint, chatType)
 		if e != nil {
 			return nil, policy.Request{}, e
 		}
@@ -275,6 +290,9 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 	affinityInput(&in, &rt.pc, rr.chat)
 	if rr.byok != nil {
 		in.TenantKey = rr.byok.usesTenantKey
+		if ov := rt.ov; ov != nil {
+			in.Overlay, in.NoSubstitution = ov.routerOverlay(), ov.tenantOnly(rt.res)
+		}
 	}
 	full, ferr := g.decide(in, rr.byok)
 	rt.full = full
@@ -303,6 +321,11 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 			return rt, internalError("Could not resolve the policy's baseline model.")
 		}
 		in.Resolution, in.Requested = res, res.Model.ID
+	}
+	if !rt.auto && !rt.ov.tenantOnly(rt.res) {
+		// Observe mode serves the catalog's deployments: a tenant
+		// endpoint is never its baseline (DESIGN §17.3).
+		in.Resolution = catalogOnly(in.Resolution)
 	}
 	in.Auto = false
 	in.Policy.Substitution = policy.SubstitutionPinned
@@ -347,6 +370,24 @@ func (g *snapshot) decide(in router.Input, byok *byokState) (router.Decision, *E
 	return dec, nil
 }
 
+// catalogOnly returns res without tenant endpoints' deployments, unless
+// it has nothing else (a pinned tenant deployment).
+func catalogOnly(res catalog.Resolution) catalog.Resolution {
+	if !slices.ContainsFunc(res.Candidates, (*catalog.Deployment).TenantOwned) {
+		return res
+	}
+	out := make([]*catalog.Deployment, 0, len(res.Candidates))
+	for _, d := range res.Candidates {
+		if !d.TenantOwned() {
+			out = append(out, d)
+		}
+	}
+	if len(out) > 0 {
+		res.Candidates = out
+	}
+	return res
+}
+
 // emptyProfile is the answer for "auto:" with no profile name: 400
 // model_not_supported, naming the profiles the caller may select.
 func (g *snapshot) emptyProfile(tenant config.Tenant, rr *routeRequest) *Error {
@@ -363,7 +404,7 @@ func (g *snapshot) emptyProfile(tenant config.Tenant, rr *routeRequest) *Error {
 // credentials make ineligible (byok, which may be nil).
 func (g *snapshot) keeper(keep func(*catalog.Deployment) string, byok *byokState) func(*catalog.Deployment) string {
 	return func(d *catalog.Deployment) string {
-		if g.adapters[d.Provider] == nil {
+		if !d.TenantOwned() && g.adapters[d.Provider] == nil {
 			return "provider type " + d.ProviderType + " is not supported"
 		}
 		if keep != nil {
@@ -620,9 +661,10 @@ func (g *snapshot) usePlan(rec *record, rt *routed) {
 	p.model, p.pinned = rt.requested, rt.res.Pinned
 	p.entries = make([]planEntry, 0, len(rt.served.Plan))
 	for _, c := range rt.served.Plan {
+		h, pv := g.handlesOf(rec.byok, c.Deployment)
 		p.entries = append(p.entries, planEntry{
-			d: c.Deployment, dropped: c.Dropped,
-			health: g.deps[c.Deployment.ID], prov: g.provs[c.Deployment.Provider],
+			d: c.Deployment, dropped: c.Dropped, health: h, prov: pv, cred: rec.byok.limiter(c.Deployment),
+			adapter: rec.byok.endpointAdapter(c.Deployment),
 		})
 	}
 	if len(p.entries) > 0 {

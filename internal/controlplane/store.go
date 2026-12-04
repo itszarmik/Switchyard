@@ -29,6 +29,9 @@ var (
 	// ErrDuplicateProvider is a credential for a provider its tenant
 	// already has an active credential for.
 	ErrDuplicateProvider = errors.New("controlplane: the tenant already has a credential for the provider")
+	// ErrLimit is a create that would take its tenant past a limit, such
+	// as control_plane.endpoints.max_per_tenant.
+	ErrLimit = errors.New("controlplane: limit reached")
 )
 
 // Page selects a page of a listing, in id order.
@@ -51,6 +54,9 @@ type Changes struct {
 	// active) credentials and tenant admin tokens.
 	Credentials []Credential
 	AdminTokens []AdminToken
+	// Endpoints are the changed (or, for a full load, active) tenant
+	// endpoints.
+	Endpoints []Endpoint
 	// Version is the highest version of any row, and at least the one
 	// asked for.
 	Version int64
@@ -96,7 +102,8 @@ type Store interface {
 	// (ErrVersionMismatch). A deleted tenant is ErrDeleted.
 	UpdateTenant(ctx context.Context, id string, ifVersion int64, update func(*Tenant) error) (Tenant, error)
 	// DeleteTenant deletes the tenant id, revokes its active keys and
-	// admin tokens and deletes its credentials, in one write. A tenant
+	// admin tokens and deletes its credentials and endpoints, in one
+	// write. A tenant
 	// already deleted is returned as it is.
 	DeleteTenant(ctx context.Context, id string, ifVersion int64) (Tenant, error)
 
@@ -135,8 +142,8 @@ type Store interface {
 	// the tenant has an active credential for its provider.
 	CreateCredential(ctx context.Context, c Credential) (Credential, error)
 	// UpdateCredential is UpdateTenant for a credential: update may change
-	// its Sealed and Hint only (a replace or a rewrap). A deleted
-	// credential is ErrDeleted.
+	// its Sealed and Hint (a replace or a rewrap) and its MaxConcurrency
+	// only. A deleted credential is ErrDeleted.
 	UpdateCredential(ctx context.Context, tenantID, id string, ifVersion int64, update func(*Credential) error) (Credential, error)
 	// DeleteCredential deletes the tenant's credential id and destroys its
 	// sealed key. A credential already deleted is returned as it is.
@@ -154,6 +161,28 @@ type Store interface {
 	// RevokeAdminToken revokes the admin token id. A token already revoked
 	// is returned as it is.
 	RevokeAdminToken(ctx context.Context, id string, ifVersion int64) (AdminToken, error)
+
+	// ListEndpoints returns a page of the tenant's endpoints in id order.
+	ListEndpoints(ctx context.Context, tenantID string, p Page) ([]Endpoint, error)
+	// GetEndpoint returns the tenant's endpoint id, deleted or not, or
+	// ErrNotFound. Endpoint ids are unique per tenant.
+	GetEndpoint(ctx context.Context, tenantID, id string) (Endpoint, error)
+	// CreateEndpoint stores e, which must be valid, for its active tenant
+	// (ErrNotFound otherwise, ErrDeleted if deleted); ErrDuplicateID if
+	// the tenant ever used its id, a deleted endpoint's included. With
+	// maxPerTenant above 0, a tenant that already has that many active
+	// endpoints gets ErrLimit: the count is taken within the write, so
+	// concurrent creates cannot exceed it.
+	CreateEndpoint(ctx context.Context, e Endpoint, maxPerTenant int) (Endpoint, error)
+	// UpdateEndpoint is UpdateTenant for an endpoint: update may change
+	// everything but its ID, TenantID and timestamps. A deleted endpoint
+	// is ErrDeleted.
+	UpdateEndpoint(ctx context.Context, tenantID, id string, ifVersion int64, update func(*Endpoint) error) (Endpoint, error)
+	// DeleteEndpoint deletes the tenant's endpoint id and, in the same
+	// write, the tenant's active credential for it (provider
+	// EndpointProvider(id)), destroying its sealed key. An endpoint
+	// already deleted is returned as it is.
+	DeleteEndpoint(ctx context.Context, tenantID, id string, ifVersion int64) (Endpoint, error)
 }
 
 // MemoryStore is a Store and Listener in memory, for tests and
@@ -169,7 +198,8 @@ type MemoryStore struct {
 	hashes  map[string]string        // hash -> key id
 	creds   map[[2]string]Credential // by tenant and id
 	tokens  map[string]AdminToken
-	tokHash map[string]string // hash -> admin token id
+	tokHash map[string]string      // hash -> admin token id
+	eps     map[[2]string]Endpoint // by tenant and id
 	now     func() time.Time
 	// listeners are the channels of the Listen calls in progress;
 	// silent, when set, sends no notifications.
@@ -197,6 +227,7 @@ func NewMemoryStore(now func() time.Time) *MemoryStore {
 	return &MemoryStore{
 		tenants: map[string]Tenant{}, keys: map[string]Key{}, hashes: map[string]string{},
 		creds: map[[2]string]Credential{}, tokens: map[string]AdminToken{}, tokHash: map[string]string{},
+		eps: map[[2]string]Endpoint{},
 		now: now, listeners: map[chan struct{}]bool{}, installation: id,
 	}
 }
@@ -315,6 +346,15 @@ func (m *MemoryStore) Changes(_ context.Context, since int64) (Changes, error) {
 		if t.Version > since && (since > 0 || !t.Revoked()) {
 			c.AdminTokens = append(c.AdminTokens, t)
 		}
+	}
+	for _, id := range slices.SortedFunc(maps.Keys(m.eps), compareCredKeys) {
+		e := m.eps[id]
+		if e.Version > since && (since > 0 || !e.Deleted()) {
+			c.Endpoints = append(c.Endpoints, cloneEndpoint(e))
+		}
+	}
+	for _, e := range m.eps {
+		c.Version = max(c.Version, e.Version)
 	}
 	for _, cr := range m.creds {
 		c.Version = max(c.Version, cr.Version)
@@ -452,6 +492,12 @@ func (m *MemoryStore) DeleteTenant(_ context.Context, id string, ifVersion int64
 			c.DeletedAt, c.UpdatedAt, c.Version = now, now, v
 			shred(&c)
 			m.creds[cid] = c
+		}
+	}
+	for eid, e := range m.eps {
+		if e.TenantID == id && !e.Deleted() {
+			e.DeletedAt, e.UpdatedAt, e.Version = now, now, v
+			m.eps[eid] = e
 		}
 	}
 	for tid, tok := range m.tokens {

@@ -500,7 +500,11 @@ func (r *record) recordUsage(latency time.Duration) {
 	}
 	var baseline usage.Money
 	hit := r.cache.entry != nil
-	if hit && r.model != nil {
+	// A tenant endpoint reports its own usage, so a request it served (or
+	// a hit on its answer) records no savings: no metric, and a baseline
+	// equal to its cost in the ledger (P17 review A7).
+	tenantServed := d != nil && d.TenantOwned() || hit && deploymentIDLabel(r.cache.entry.Deployment) == labelTenantEndpoint
+	if hit && r.model != nil && !tenantServed {
 		// Cache savings: the baseline cost of the call the hit avoided.
 		baseline = r.baselineCost(a.tokens)
 		r.g.metrics.savingsCache.Add(baseline.Float64())
@@ -509,16 +513,18 @@ func (r *record) recordUsage(latency time.Duration) {
 	// a hedge race's loser costs its estimate, and its tokens, estimated,
 	// are not counted.
 	for _, b := range r.billed {
-		r.g.metrics.cost.WithLabelValues(b.d.Provider, b.d.Model.ID).Add(b.cost.Float64())
+		r.g.metrics.cost.WithLabelValues(providerLabel(b.d.Provider), modelLabel(b.d)).Add(b.cost.Float64())
 		if !b.estimated {
 			addTokens(r.g.metrics.tokens, b.d, b.tokens)
 		}
 	}
 	if d != nil && a.costKnown {
 		m := r.g.metrics
-		m.cost.WithLabelValues(d.Provider, d.Model.ID).Add(a.cost.Float64())
+		m.cost.WithLabelValues(providerLabel(d.Provider), modelLabel(d)).Add(a.cost.Float64())
 		addTokens(m.tokens, d, a.tokens)
-		if r.model != nil {
+		if tenantServed {
+			baseline = a.cost
+		} else if r.model != nil {
 			baseline = r.baselineCost(a.tokens)
 		}
 		m.savingsRouting.Add(baseline.Sub(a.cost).Float64())
@@ -535,7 +541,7 @@ func (r *record) recordUsage(latency time.Duration) {
 		if d != nil && a.costKnown {
 			shadowCost, shadowKnown = usage.CostFor(shadow.Model.Type, a.tokens, shadow.Prices)
 		}
-		if shadowKnown {
+		if shadowKnown && !tenantServed && !shadow.TenantOwned() {
 			r.g.metrics.projectedSavings.Add(baseline.Sub(shadowCost).Float64())
 		}
 	}
@@ -575,7 +581,7 @@ func (r *record) recordUsage(latency time.Duration) {
 		ev.Hedge, ev.HedgeDelayMS, ev.HedgeOverheadCost = r.hedge.lane, ms(r.hedge.delay), r.hedgeOverhead()
 	}
 	if shadow != nil {
-		ev.ShadowDeployment, ev.ShadowCost, ev.ShadowCostKnown = shadow.ID, shadowCost, shadowKnown
+		ev.ShadowDeployment, ev.ShadowCost, ev.ShadowCostKnown = shadow.ID, shadowCost, shadowKnown && !tenantServed && !shadow.TenantOwned()
 	}
 	if r.route != nil {
 		ev.Category = r.route.assessment.Category
@@ -695,13 +701,25 @@ func (r *record) splitOverhead(ev *usage.Event) []*usage.Event {
 
 // baselineCost prices t at the request's baseline model's cheapest priced
 // deployment (DESIGN §12.4), or returns 0 when none is priced.
+//
+// Tenant endpoints' deployments are never a baseline (DESIGN §17.3): a
+// tenant-only model has none, and its requests save nothing (baseline
+// returns false then).
 func (r *record) baselineCost(t usage.Tokens) usage.Money {
-	prices := make([]config.Pricing, len(r.model.Deployments))
-	for i, md := range r.model.Deployments {
-		prices[i] = md.Prices
-	}
-	b, _ := usage.BaselineCost(r.model.Type, t, prices)
+	b, _ := r.baseline(t)
 	return b
+}
+
+// baseline is baselineCost, reporting whether the baseline model has a
+// priced catalog deployment.
+func (r *record) baseline(t usage.Tokens) (usage.Money, bool) {
+	prices := make([]config.Pricing, 0, len(r.model.Deployments))
+	for _, md := range r.model.Deployments {
+		if !md.TenantOwned() {
+			prices = append(prices, md.Prices)
+		}
+	}
+	return usage.BaselineCost(r.model.Type, t, prices)
 }
 
 // addTokens counts t in the tokens metric of deployment d.
@@ -711,7 +729,7 @@ func addTokens(c *prometheus.CounterVec, d *catalog.Deployment, t usage.Tokens) 
 		n    int64
 	}{{"input", t.Input}, {"cached_input", t.CachedInput}, {"cache_write", t.CacheWrite}, {"cache_write_1h", t.CacheWrite1h}, {"output", t.Output}} {
 		if class.n > 0 {
-			c.WithLabelValues(d.Provider, d.Model.ID, class.name).Add(float64(class.n))
+			c.WithLabelValues(providerLabel(d.Provider), modelLabel(d), class.name).Add(float64(class.n))
 		}
 	}
 }
