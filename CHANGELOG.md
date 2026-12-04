@@ -4,7 +4,7 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
-## Unreleased
+## v0.10.0 (2026-12-04)
 
 Tenant endpoints: tenants route to provider endpoints they run or rent
 themselves, behind an egress policy that makes server-side request forgery
