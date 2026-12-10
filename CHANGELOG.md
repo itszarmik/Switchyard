@@ -4,7 +4,7 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
-## Unreleased
+## v0.11.0 (2026-12-10)
 
 Policies at runtime: policies stored in Postgres and synced like keys,
 inheritance with `extends`, tenant policies that can only tighten what the
