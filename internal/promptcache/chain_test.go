@@ -320,10 +320,12 @@ func TestChainLatencyP99(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing test")
 	}
-	bound := 2 * time.Millisecond
 	if raceEnabled {
-		bound = 40 * time.Millisecond
+		// The race detector makes timings vary too much on shared CI
+		// runners to assert a percentile; the bound holds without it.
+		t.Skip("timing test: the bound is checked without the race detector")
 	}
+	bound := 2 * time.Millisecond
 	body := bigConversation(200 << 10)
 	if len(body) < 200<<10 {
 		t.Fatalf("conversation is %d bytes", len(body))
