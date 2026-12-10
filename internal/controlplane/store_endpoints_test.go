@@ -58,6 +58,7 @@ func sameEndpoint(got, want Endpoint) string {
 // (TestMemoryStoreEndpointContract) and PostgresStore (its integration
 // test).
 func endpointStoreContract(t *testing.T, s Store) {
+	s.SetConfigPolicies(testConfigPolicy)
 	ctx := context.Background()
 	must := func(err error) {
 		t.Helper()
@@ -357,6 +358,7 @@ func TestEndpointModelsJSON(t *testing.T) {
 // the same write, one on the same origin keeps it, and a credential for a
 // deleted, unknown or keyless endpoint is refused inside its write.
 func endpointKeyBindingContract(t *testing.T, s Store) {
+	s.SetConfigPolicies(testConfigPolicy)
 	ctx := context.Background()
 	kms := testKMS(t, "k1")
 	must := func(err error) {

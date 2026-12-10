@@ -34,26 +34,8 @@ const (
 func (st *loadState) validateCache(c *Config, models map[string]*Model) {
 	semanticAt := ""
 	for i := range c.Policies {
-		p := &c.Policies[i]
-		base := indexPath("policies", i)
-		st.checkCachePolicy(base+".cache", &p.Cache)
-		if p.Cache.Semantic.Enabled && semanticAt == "" {
-			semanticAt = base + ".cache"
-		}
-		for j := range p.Rules {
-			r := &p.Rules[j]
-			if r.Set.Cache == nil {
-				continue
-			}
-			sp := indexPath(base+".rules", j) + ".set.cache"
-			if IsQualityRule(&r.Match) {
-				st.errorAt(sp, msgQualityRuleSet)
-				continue
-			}
-			st.checkCachePolicy(sp, r.Set.Cache)
-			if r.Set.Cache.Semantic.Enabled && semanticAt == "" {
-				semanticAt = sp
-			}
+		if at := st.checkPolicyCache(indexPath("policies", i), &c.Policies[i]); semanticAt == "" {
+			semanticAt = at
 		}
 	}
 
@@ -84,6 +66,32 @@ func (st *loadState) validateCache(c *Config, models map[string]*Model) {
 
 // pathCacheURL is the cache instance's URL setting.
 const pathCacheURL = "storage.redis.cache_url"
+
+// checkPolicyCache checks the cache blocks of the policy at base and of
+// its own rules, and returns the path of the first that enables the
+// semantic cache, or "".
+func (st *loadState) checkPolicyCache(base string, p *Policy) string {
+	semanticAt := ""
+	st.checkCachePolicy(base+".cache", &p.Cache)
+	if p.Cache.Semantic.Enabled {
+		semanticAt = base + ".cache"
+	}
+	for j, r := range p.OwnRules() {
+		if r.Set.Cache == nil {
+			continue
+		}
+		sp := indexPath(base+".rules", j) + ".set.cache"
+		if RuleIsQuality(&r) {
+			st.errorAt(sp, msgQualityRuleSet)
+			continue
+		}
+		st.checkCachePolicy(sp, r.Set.Cache)
+		if r.Set.Cache.Semantic.Enabled && semanticAt == "" {
+			semanticAt = sp
+		}
+	}
+	return semanticAt
+}
 
 // redisDB returns the database a Redis URL selects, as the client reads it
 // (redis.ParseURL, which honors a db query parameter over the path), and

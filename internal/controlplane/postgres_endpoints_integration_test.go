@@ -58,3 +58,28 @@ func TestPostgresEndpointLimitConcurrent(t *testing.T) {
 		t.Fatalf("%d creates succeeded and %d endpoints exist, want %d", ok, len(list), limit)
 	}
 }
+
+// TestPostgresPolicyStoreContract runs policyStoreContract on Postgres.
+func TestPostgresPolicyStoreContract(t *testing.T) {
+	t.Parallel()
+	policyStoreContract(t, openStore(t, schemaDSN(t)))
+}
+
+// TestPostgresPolicyRace and TestPostgresPolicyTombstoneRef run the
+// review round 1 (B6) contracts on Postgres.
+func TestPostgresPolicyRace(t *testing.T) {
+	t.Parallel()
+	policyRaceContract(t, openStore(t, schemaDSN(t)))
+}
+
+func TestPostgresPolicyTombstoneRef(t *testing.T) {
+	t.Parallel()
+	policyTombstoneRefContract(t, openStore(t, schemaDSN(t)))
+}
+
+// TestPostgresStoreRefsOutcomes: Postgres gives the outcomes the memory
+// store gives (review round 2, B12).
+func TestPostgresStoreRefsOutcomes(t *testing.T) {
+	t.Parallel()
+	checkRefsOutcomes(t, refsOutcomes(t, openStore(t, schemaDSN(t))))
+}

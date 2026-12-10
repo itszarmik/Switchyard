@@ -38,18 +38,9 @@ func CachePolicyWithDefaults(p CachePolicy) CachePolicy {
 	return p
 }
 
-// applyCacheDefaults fills every policy's cache block, every rule's
-// set.cache block, cache and semantic_cache.
+// applyCacheDefaults fills cache and semantic_cache. Policies' cache
+// blocks, their rules' included, are filled by applyPolicyDefaults.
 func applyCacheDefaults(c *Config) {
-	for i := range c.Policies {
-		p := &c.Policies[i]
-		p.Cache = CachePolicyWithDefaults(p.Cache)
-		for j := range p.Rules {
-			if s := p.Rules[j].Set.Cache; s != nil {
-				*s = CachePolicyWithDefaults(*s)
-			}
-		}
-	}
 	setDefault(&c.Cache.LookupTimeout, Duration(DefaultCacheLookupTimeout))
 	setDefault(&c.Cache.MaxEntryBytes, DefaultCacheMaxEntryBytes)
 	setDefault(&c.Cache.MemoryMaxEntries, DefaultCacheMemoryMaxEntries)

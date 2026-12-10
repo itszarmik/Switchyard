@@ -57,6 +57,9 @@ type Changes struct {
 	// Endpoints are the changed (or, for a full load, active) tenant
 	// endpoints.
 	Endpoints []Endpoint
+	// Policies are the changed (or, for a full load, active) database
+	// policies.
+	Policies []Policy
 	// Version is the highest version of any row, and at least the one
 	// asked for.
 	Version int64
@@ -102,8 +105,8 @@ type Store interface {
 	// (ErrVersionMismatch). A deleted tenant is ErrDeleted.
 	UpdateTenant(ctx context.Context, id string, ifVersion int64, update func(*Tenant) error) (Tenant, error)
 	// DeleteTenant deletes the tenant id, revokes its active keys and
-	// admin tokens and deletes its credentials and endpoints, in one
-	// write. A tenant
+	// admin tokens and deletes its credentials, endpoints and policies,
+	// in one write. A tenant
 	// already deleted is returned as it is.
 	DeleteTenant(ctx context.Context, id string, ifVersion int64) (Tenant, error)
 
@@ -183,6 +186,42 @@ type Store interface {
 	// EndpointProvider(id)), destroying its sealed key. An endpoint
 	// already deleted is returned as it is.
 	DeleteEndpoint(ctx context.Context, tenantID, id string, ifVersion int64) (Endpoint, error)
+
+	// ListPolicies returns a page of the tenant's policies in id order,
+	// or, with tenantID "", of the operator's.
+	ListPolicies(ctx context.Context, tenantID string, p Page) ([]Policy, error)
+	// GetPolicy returns the policy id, deleted or not, or ErrNotFound.
+	GetPolicy(ctx context.Context, id string) (Policy, error)
+	// CreatePolicy stores p, which must be valid: for a tenant policy, for
+	// its active tenant (ErrNotFound otherwise, ErrDeleted if deleted).
+	// ErrDuplicateID if an active policy has its id (a deleted one is
+	// replaced). With opts.Limit above 0, a tenant (or, for an operator
+	// policy, the operator) that already has that many active policies
+	// gets ErrLimit. Within the write, the chain of database policies p
+	// extends is checked (checkChain): ErrUnknownPolicy or
+	// ErrPolicyCycle; and unless opts.Adopt, an id that an active tenant,
+	// key or policy already names (a configuration policy a reload
+	// removed, say) is a *ReferencedError (ErrPolicyIDReferenced) naming
+	// them: creating the policy would silently change what they route by.
+	CreatePolicy(ctx context.Context, p Policy, opts CreatePolicyOptions) (Policy, error)
+	// UpdatePolicy is UpdateTenant for a policy: update may change its
+	// Extends and Body only, and the new chain is checked as
+	// CreatePolicy checks it. A deleted policy is ErrDeleted.
+	UpdatePolicy(ctx context.Context, id string, ifVersion int64, update func(*Policy) error) (Policy, error)
+	// DeletePolicy deletes the policy id unless an active tenant, key or
+	// policy references it: then it returns an *InUseError (ErrInUse)
+	// naming them, checked within the write. A row a configuration policy
+	// of the same id shadows is deleted whatever names the id: the
+	// references resolve to the configuration's policy. A policy already
+	// deleted is returned as it is.
+	DeletePolicy(ctx context.Context, id string, ifVersion int64) (Policy, error)
+
+	// SetConfigPolicies tells the store which policy ids the configuration
+	// in force defines, so that a write resolves a reference the database
+	// has no row for against it, within the write (resolveRef). Until it
+	// is called, such an id is unknown (ErrUnknownPolicy): the store fails
+	// closed. The app sets it at startup and after every reload.
+	SetConfigPolicies(isConfig func(id string) bool)
 }
 
 // MemoryStore is a Store and Listener in memory, for tests and
@@ -200,7 +239,10 @@ type MemoryStore struct {
 	tokens  map[string]AdminToken
 	tokHash map[string]string      // hash -> admin token id
 	eps     map[[2]string]Endpoint // by tenant and id
-	now     func() time.Time
+	pols    map[string]Policy
+	// isConfig is SetConfigPolicies'.
+	isConfig configPolicies
+	now      func() time.Time
 	// listeners are the channels of the Listen calls in progress;
 	// silent, when set, sends no notifications.
 	listeners map[chan struct{}]bool
@@ -227,7 +269,7 @@ func NewMemoryStore(now func() time.Time) *MemoryStore {
 	return &MemoryStore{
 		tenants: map[string]Tenant{}, keys: map[string]Key{}, hashes: map[string]string{},
 		creds: map[[2]string]Credential{}, tokens: map[string]AdminToken{}, tokHash: map[string]string{},
-		eps: map[[2]string]Endpoint{},
+		eps: map[[2]string]Endpoint{}, pols: map[string]Policy{},
 		now: now, listeners: map[chan struct{}]bool{}, installation: id,
 	}
 }
@@ -353,6 +395,15 @@ func (m *MemoryStore) Changes(_ context.Context, since int64) (Changes, error) {
 			c.Endpoints = append(c.Endpoints, cloneEndpoint(e))
 		}
 	}
+	for _, id := range slices.Sorted(maps.Keys(m.pols)) {
+		p := m.pols[id]
+		if p.Version > since && (since > 0 || !p.Deleted()) {
+			c.Policies = append(c.Policies, clonePolicy(p))
+		}
+	}
+	for _, p := range m.pols {
+		c.Version = max(c.Version, p.Version)
+	}
 	for _, e := range m.eps {
 		c.Version = max(c.Version, e.Version)
 	}
@@ -429,6 +480,9 @@ func (m *MemoryStore) CreateTenant(_ context.Context, t Tenant) (Tenant, error) 
 	if _, dup := m.tenants[t.ID]; dup {
 		return Tenant{}, ErrDuplicateID
 	}
+	if err := policyRefCheck(t.Policy, "", m.lookupPolicy, m.isConfig); err != nil {
+		return Tenant{}, err
+	}
 	t = cloneTenant(t)
 	t.Version, t.CreatedAt = m.write()
 	t.UpdatedAt, t.DeletedAt = t.CreatedAt, time.Time{}
@@ -455,6 +509,11 @@ func (m *MemoryStore) UpdateTenant(_ context.Context, id string, ifVersion int64
 	next := cloneTenant(t)
 	if err := update(&next); err != nil {
 		return Tenant{}, err
+	}
+	if next.Policy != t.Policy {
+		if err := policyRefCheck(next.Policy, "", m.lookupPolicy, m.isConfig); err != nil {
+			return Tenant{}, err
+		}
 	}
 	next.ID, next.CreatedAt, next.DeletedAt = t.ID, t.CreatedAt, time.Time{}
 	next.Version, next.UpdatedAt = m.write()
@@ -498,6 +557,12 @@ func (m *MemoryStore) DeleteTenant(_ context.Context, id string, ifVersion int64
 		if e.TenantID == id && !e.Deleted() {
 			e.DeletedAt, e.UpdatedAt, e.Version = now, now, v
 			m.eps[eid] = e
+		}
+	}
+	for pid, p := range m.pols {
+		if p.TenantID == id && !p.Deleted() {
+			p.DeletedAt, p.UpdatedAt, p.Version = now, now, v
+			m.pols[pid] = p
 		}
 	}
 	for tid, tok := range m.tokens {
@@ -555,7 +620,7 @@ func (m *MemoryStore) checkNewKey(k Key) error {
 	if _, dup := m.hashes[k.Hash]; dup {
 		return ErrDuplicateHash
 	}
-	return nil
+	return policyRefCheck(k.Policy, k.TenantID, m.lookupPolicy, m.isConfig)
 }
 
 // CreateKey implements Store.
@@ -594,6 +659,11 @@ func (m *MemoryStore) UpdateKey(_ context.Context, id string, ifVersion int64, u
 	next := cloneKey(k)
 	if err := update(&next); err != nil {
 		return Key{}, err
+	}
+	if next.Policy != k.Policy {
+		if err := policyRefCheck(next.Policy, k.TenantID, m.lookupPolicy, m.isConfig); err != nil {
+			return Key{}, err
+		}
 	}
 	next.ID, next.TenantID, next.Hash, next.Hint, next.CreatedAt, next.RevokedAt = k.ID, k.TenantID, k.Hash, k.Hint, k.CreatedAt, time.Time{}
 	next.GraceUntil = k.GraceUntil // only a rotation sets it

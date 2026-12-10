@@ -3,6 +3,8 @@ package router
 import (
 	"math"
 	"strconv"
+
+	"switchyard/internal/policy"
 )
 
 // Explanation is the routing decision and its reasons, in the DESIGN §9.7
@@ -13,6 +15,20 @@ import (
 type Explanation struct {
 	// Policy is the base policy's ID ("" for the built-in defaults).
 	Policy string `json:"policy"`
+	// PolicyChain is the policy's inheritance chain, its own id first,
+	// when it extends another; PolicyHash its content hash; BasePolicy, for
+	// a tenant policy, the operator's policy for the tenant that it
+	// tightens; and RuleTrace every rule's outcome (DESIGN §13). The router
+	// leaves them empty; the gateway's explain endpoint fills them in.
+	PolicyChain []string           `json:"policy_chain,omitempty"`
+	PolicyHash  string             `json:"policy_hash,omitempty"`
+	BasePolicy  string             `json:"base_policy,omitempty"`
+	RuleTrace   []policy.RuleTrace `json:"rule_trace,omitempty"`
+	// TenantRule and TenantQualityRule are, under a tenant policy, the
+	// tenant policy's rules that applied; MatchedRule and
+	// MatchedQualityRule are then its base's.
+	TenantRule        string `json:"tenant_rule,omitempty"`
+	TenantQualityRule string `json:"tenant_quality_rule,omitempty"`
 	// MatchedRule is the governance rule that applied, or "".
 	MatchedRule string `json:"matched_rule"`
 	// MatchedQualityRule is the quality rule that applied on top of it,

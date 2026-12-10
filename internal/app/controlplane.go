@@ -75,6 +75,10 @@ type directory struct {
 	// current is the configuration in force, for the admin API, which
 	// reads it without mu.
 	current atomic.Pointer[config.Config]
+	// features are the features this replica runs, which database
+	// policies are compiled against (setFeatures); nil before startup
+	// knows them.
+	features atomic.Pointer[controlplane.Features]
 	// creds is the resolver of the database's credentials, or nil: a sync
 	// that deletes or replaces a credential drops its plaintext, a version
 	// regression drops everything, and its sweeper runs until stop.
@@ -152,9 +156,15 @@ func newDirectory(cfg *config.Config, reg prometheus.Registerer, logger *slog.Lo
 // build returns the directory of d.cfg and data, with d.mu held (or
 // before d is shared).
 func (d *directory) build(previous *controlplane.Directory) *controlplane.Directory {
+	return d.buildFor(d.cfg, d.data, previous)
+}
+
+// buildFor returns the directory of cfg and data, previous the directory
+// it replaces, whether d.mu is held or not.
+func (d *directory) buildFor(cfg *config.Config, data *controlplane.Data, previous *controlplane.Directory) *controlplane.Directory {
 	o := controlplane.BuildOptions{
-		Config: d.cfg, Data: d.data, Now: d.now, Metrics: d.metrics, Logger: d.log, Previous: previous,
-		MaxStaleness: d.cfg.ControlPlane.MaxStaleness.Std(),
+		Config: cfg, Data: data, Now: d.now, Metrics: d.metrics, Logger: d.log, Previous: previous, Features: d.features.Load(),
+		MaxStaleness: cfg.ControlPlane.MaxStaleness.Std(),
 	}
 	if d.syncer != nil {
 		o.LastSync = d.syncer.LastSync()
@@ -163,19 +173,55 @@ func (d *directory) build(previous *controlplane.Directory) *controlplane.Direct
 }
 
 // setConfig puts the directory of cfg, and the database part in force, in
-// force: for a reload, after the gateway's snapshot is committed.
-func (d *directory) setConfig(cfg *config.Config) {
+// force: for a reload, after the gateway's snapshot is committed. The
+// directory is built, and prime (if not nil) compiles its database
+// policies for the staged snapshot, without d.mu held, so that syncs and
+// admin writes do not wait on them (review round 3: about 0.9 s for 2,500
+// policies); then, under d.mu, commit (if not nil) commits the snapshot
+// and the directory goes in force: no request on the new snapshot uses
+// policies flattened on the old configuration (review round 2). If the
+// directory changed meanwhile (a sync), it is built and primed again
+// under d.mu.
+func (d *directory) setConfig(cfg *config.Config, prime func(next *controlplane.Directory), commit func()) {
+	d.mu.Lock()
+	prev, data := d.holder.Load(), d.data
+	d.mu.Unlock()
+	next := d.buildFor(cfg, data, prev)
+	if prime != nil {
+		prime(next)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if cur := d.holder.Load(); cur != prev || d.data != data {
+		next = d.buildFor(cfg, d.data, cur)
+		if prime != nil {
+			prime(next)
+		}
+	}
+	if commit != nil {
+		commit()
+	}
 	d.cfg = cfg
 	d.current.Store(cfg)
-	d.holder.Store(d.build(d.holder.Load()))
+	d.holder.Store(next)
 	if d.syncer != nil {
 		d.syncer.SetPollInterval(cfg.ControlPlane.PollInterval.Std())
 	}
 	if d.onData != nil {
 		// A reload can drop database tenants (a configuration tenant now
 		// shadows one), and with them their endpoints (P17 review C5).
+		d.onData(nil, d.data, d.holder.Load())
+	}
+}
+
+// setFeatures records the features this replica runs and rebuilds the
+// directory, whose database policies turn off the ones it does not.
+func (d *directory) setFeatures(f controlplane.Features) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.features.Store(&f)
+	d.holder.Store(d.build(d.holder.Load()))
+	if d.onData != nil {
 		d.onData(nil, d.data, d.holder.Load())
 	}
 }
@@ -203,6 +249,17 @@ func (d *directory) start(cp controlPlaneStorage, cfg *config.Config) error {
 	if cp.store == nil {
 		return nil
 	}
+	// Writes resolve a policy reference the database has no row for
+	// against the configuration in force, within the write.
+	cp.store.SetConfigPolicies(func(id string) bool {
+		c := d.current.Load()
+		for i := range c.Policies {
+			if c.Policies[i].ID == id {
+				return true
+			}
+		}
+		return false
+	})
 	o := controlplane.SyncerOptions{
 		Source: cp.store, Listener: cp.listener, PollInterval: cfg.ControlPlane.PollInterval.Std(),
 		Publish: d.setData, Metrics: d.metrics, Logger: d.log, Now: d.now,

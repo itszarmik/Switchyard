@@ -320,13 +320,14 @@ func (s *Syncer) sync(ctx context.Context, trigger string) {
 		s.publish(fullData(c), trigger, r)
 		return
 	}
-	if len(c.Tenants) == 0 && len(c.Keys) == 0 && len(c.Credentials) == 0 && len(c.AdminTokens) == 0 && len(c.Endpoints) == 0 && c.Version == cur.Version {
+	if len(c.Tenants) == 0 && len(c.Keys) == 0 && len(c.Credentials) == 0 && len(c.AdminTokens) == 0 && len(c.Endpoints) == 0 && len(c.Policies) == 0 && c.Version == cur.Version {
 		s.synced(trigger, r)
 		return
 	}
 	next := &Data{
 		Version: max(cur.Version, c.Version), Tenants: maps.Clone(cur.Tenants), Keys: maps.Clone(cur.Keys),
 		Credentials: maps.Clone(cur.Credentials), AdminTokens: maps.Clone(cur.AdminTokens), Endpoints: maps.Clone(cur.Endpoints),
+		Policies: maps.Clone(cur.Policies),
 	}
 	apply(next, c)
 	s.publish(next, trigger, r)
@@ -386,7 +387,7 @@ func fullData(c Changes) *Data {
 	d := &Data{
 		Version: c.Version, Tenants: make(map[string]*Tenant, len(c.Tenants)), Keys: make(map[string]*Key, len(c.Keys)),
 		Credentials: make(map[string]*Credential, len(c.Credentials)), AdminTokens: make(map[string]*AdminToken, len(c.AdminTokens)),
-		Endpoints: make(map[string]*Endpoint, len(c.Endpoints)),
+		Endpoints: make(map[string]*Endpoint, len(c.Endpoints)), Policies: make(map[string]*Policy, len(c.Policies)),
 	}
 	apply(d, c)
 	return d
@@ -443,6 +444,17 @@ func apply(d *Data, c Changes) {
 			continue
 		}
 		d.Endpoints[e.Key()] = e
+	}
+	if d.Policies == nil {
+		d.Policies = make(map[string]*Policy)
+	}
+	for i := range c.Policies {
+		p := &c.Policies[i]
+		if p.Deleted() {
+			delete(d.Policies, p.ID)
+			continue
+		}
+		d.Policies[p.ID] = p
 	}
 }
 

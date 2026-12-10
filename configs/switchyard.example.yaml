@@ -402,6 +402,14 @@ policies:
       - name: staging-is-cheap
         match: { header: { x-env: staging } }
         set: { profile: cheap }
+      # A rule expression (when:, ANDed with match) for what the fixed
+      # conditions cannot say: the reporting team's overnight jobs take
+      # the cheap profile. Expressions are type-checked at load; time is
+      # UTC. One that reads task, difficulty or est_input_tokens makes its
+      # rule a quality rule.
+      - name: overnight-reports
+        when: 'header("x-team") == "reporting" && (time.hour >= 22 || time.hour < 6) && !has_tools'
+        set: { profile: cheap }
       # A quality rule: hard coding requests need a higher bar than their
       # profile's.
       - name: code-needs-quality
@@ -483,6 +491,13 @@ policies:
     # Default allow.
     tenant_endpoints: deny
     on_unmet: reject
+  # Inheritance: everything batch sets, plus EU-only providers. A policy
+  # that extends another inherits every field it does not set; cache,
+  # prompt_cache and hedging merge field by field, and the parent's rules
+  # follow its own. Chains are at most 4 extends deep.
+  - id: batch-eu
+    extends: batch
+    require_tags: [zdr, region_eu]
   # Interactive traffic where tail latency matters more than a few percent
   # more calls: hedged requests (DESIGN §14.9). Uncomment to use it.
   # - id: interactive
@@ -673,6 +688,15 @@ tenants:
 #       allow_hosts: ["*.openai.azure.com", "*.example-llm.com"]
 #       allowed_ports: [443]
 #       allow_http: false
+#   # Policies in the database (DESIGN §13.5): operator policies
+#   # (/admin/v1/policies) and tenants' own policies
+#   # (/admin/v1/tenants/{id}/policies), which can only tighten the policy
+#   # the operator assigned to their tenant. enabled is restart-only.
+#   policies:
+#     enabled: true
+#     max_per_tenant: 20
+#     max_rules: 64
+#     max_operator: 500
 
 # Budget settings for every tenant.
 budgets:

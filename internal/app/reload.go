@@ -20,6 +20,7 @@ import (
 	"switchyard/internal/cache/semantic"
 	"switchyard/internal/catalog"
 	"switchyard/internal/config"
+	"switchyard/internal/controlplane"
 	"switchyard/internal/eval"
 	"switchyard/internal/gateway"
 	"switchyard/internal/providers"
@@ -194,9 +195,13 @@ func (a *App) doReload() (ReloadResult, error) {
 	// Swap: the gateway first, so a key that the new directory admits
 	// finds its policy in the new snapshot. A request the old directory
 	// admitted with a key whose policy the new snapshot lacks is refused
-	// by the gateway (see the package documentation).
-	staged.Commit()
-	r.dir.setConfig(cfg)
+	// by the gateway (see the package documentation). The new directory's
+	// database policies are compiled for the staged snapshot before it is
+	// committed, so that its first request uses them (review round 2),
+	// outside the directory's lock (review round 3); once the directory
+	// is in force, the snapshot drops them (Settle).
+	r.dir.setConfig(cfg, func(next *controlplane.Directory) { staged.PrimePolicies(next.Policies()) }, staged.Commit)
+	staged.Settle()
 	a.limits.Store(ratelimit.NewLimits(cfg))
 	a.budgetFailClosed.Store(cfg.Budgets.FailMode == config.BudgetFailClosed)
 	a.srv.SetConfigVersion(snap.Version())

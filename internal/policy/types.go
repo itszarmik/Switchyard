@@ -56,6 +56,9 @@ type Request struct {
 	Stream, HasTools, HasImages bool
 	// EstInputTokens is the gateway's input-token estimate.
 	EstInputTokens int64
+	// Now is the time when expressions read as time.hour and
+	// time.weekday (in UTC); zero means the current time.
+	Now time.Time
 }
 
 // Constraints are the routing objective and soft constraints in force.
@@ -80,12 +83,29 @@ type Constraints struct {
 type Effective struct {
 	// PolicyID names the base policy ("" for built-in defaults).
 	PolicyID string
+	// PolicyHash is the content hash of PolicyID's flattened policy
+	// (config.PolicyHash); cached auto-routed entries are keyed by it, so
+	// an edit of the policy or of an ancestor never serves an entry
+	// routed under the old rules.
+	PolicyHash string
+	// PolicyChain is PolicyID's inheritance chain, its own id first; nil
+	// for a policy that extends nothing. Shared: callers must not modify
+	// it.
+	PolicyChain []string
+	// BasePolicyID and BaseHash are, for a tenant policy (DESIGN §13.4),
+	// the operator's policy for the tenant that it tightens and its
+	// content hash; "" otherwise.
+	BasePolicyID, BaseHash string
 	// MatchedRule names the governance rule that applied (the first that
 	// matched), or "".
 	MatchedRule string
 	// MatchedQualityRule names the quality rule that applied on top of it
 	// (the first that matched), or "".
 	MatchedQualityRule string
+	// TenantRule and TenantQualityRule name, under a tenant policy, the
+	// tenant policy's governance and quality rules that applied, or "";
+	// MatchedRule and MatchedQualityRule are then the base's.
+	TenantRule, TenantQualityRule string
 	// Profile is the profile in force for auto requests, after rules,
 	// headers and budget downgrade.
 	Profile string
@@ -96,6 +116,10 @@ type Effective struct {
 	// Allow, Deny, Prefer and RequireTags are as in config.Policy, after
 	// rule overrides.
 	Allow, Deny, Prefer, RequireTags []string
+	// TenantAllow is, under a tenant policy, the tenant policy's own allow
+	// list after its rules: a deployment must match both Allow (the
+	// operator's) and TenantAllow, each when not empty. Nil otherwise.
+	TenantAllow []string
 	// Substitution is SubstitutionPinned or SubstitutionEquivalent, with
 	// MaxQualityDrop for the latter.
 	Substitution   string

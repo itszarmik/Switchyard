@@ -66,9 +66,13 @@ func (g *snapshot) Embeddings(ctx context.Context, ex Exchange) {
 	// else of it does, since embeddings never change models.
 	tenant := *rec.caller
 	_, span := tracing.Start(ctx, tracing.SpanPolicy)
-	eff, perr := g.policy.Resolve(tenant, rec.keyID, policy.Request{
+	eng := rec.pol
+	if eng == nil {
+		eng = g.engine()
+	}
+	eff, perr := eng.Resolve(tenant, rec.keyID, policy.Request{
 		Model: req.Model(), KeyID: rec.keyID, KeyTags: keyTags(tenant, rec.keyID),
-		Headers: ex.Header(), Tags: rec.tags, EstInputTokens: estIn,
+		Headers: ex.Header(), Tags: rec.tags, EstInputTokens: estIn, Now: g.now(),
 	})
 	span.End()
 	if perr != nil {

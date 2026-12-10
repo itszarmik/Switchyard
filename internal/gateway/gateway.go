@@ -232,10 +232,17 @@ type snapshot struct {
 	failClosed    bool
 	failMode      string
 	configVersion string
+	// cfg is the configuration the snapshot was built from.
+	cfg *config.Config
 
 	// policy resolves each request's effective policy; assessor rates its
 	// difficulty; router plans it.
-	policy   *policy.Engine
+	policy *policy.Engine
+	// policyCache holds the overlay of the database policies on policy.
+	policyCache *policyCache
+	// globs indexes the globs of policy's policies over router's
+	// deployments; an overlay has its own.
+	globs    *router.GlobIndex
 	assessor quality.Assessor
 	router   *router.Router
 }
@@ -346,6 +353,7 @@ func (g *Gateway) build(cfg *config.Config, configVersion string, at time.Time) 
 		drop:          cfg.Routing.DropUnsupportedParams,
 		created:       time.Now().Unix(),
 		configVersion: configVersion,
+		cfg:           cfg,
 	}
 	for _, p := range cfg.Providers {
 		var (
@@ -375,6 +383,7 @@ func (g *Gateway) build(cfg *config.Config, configVersion string, at time.Time) 
 	if s.policy, err = policy.New(cfg); err != nil {
 		return nil, fmt.Errorf("gateway: %w", err)
 	}
+	s.policyCache = &policyCache{log: g.log}
 	h, err := quality.NewHeuristic(cfg.Routing.Assessor.Weights)
 	if err != nil {
 		return nil, fmt.Errorf("gateway: routing.assessor: %w", err)
@@ -413,6 +422,9 @@ func (g *Gateway) build(cfg *config.Config, configVersion string, at time.Time) 
 		tracker = nil
 	}
 	s.router = router.New(cat, tracker, s.routing)
+	// The configuration's policies' globs, matched against the
+	// deployments once (review round 3, A20/B21).
+	s.globs = s.router.NewGlobIndex(s.policy, nil)
 	return s, nil
 }
 

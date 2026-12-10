@@ -40,6 +40,10 @@ func price(t testing.TB, s string) config.Price {
 
 // testConfig is a configuration with one policy, the profiles cheap and
 // best, and the given tenants.
+// testConfigPolicy reports whether testConfig defines the policy id, for
+// Store.SetConfigPolicies.
+func testConfigPolicy(id string) bool { return id == "gold" }
+
 func testConfig(tenants ...config.Tenant) *config.Config {
 	return &config.Config{
 		Tenants:  tenants,

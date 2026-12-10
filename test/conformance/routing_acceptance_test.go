@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -374,7 +375,13 @@ func TestRoutingAcceptanceExplainAgrees(t *testing.T) {
 			if err := cmd.Run(); err != nil {
 				t.Fatalf("switchyard route explain: %v\n%s", err, stderr.String())
 			}
-			if !bytes.Equal(stdout.Bytes(), r.body) {
+			// The endpoint shows an API key the conditions of its own
+			// tenant's rules only; the CLI is the operator's and shows
+			// all of them (review round 1, A4): the rest is identical.
+			failed := regexp.MustCompile(`"failed": "[^"]*"`)
+			cli := failed.ReplaceAll(stdout.Bytes(), []byte(`"failed": ""`))
+			endpoint := failed.ReplaceAll(r.body, []byte(`"failed": ""`))
+			if !bytes.Equal(cli, endpoint) {
 				t.Errorf("the CLI and the endpoint differ\nCLI:\n%s\nendpoint:\n%s", stdout.Bytes(), r.body)
 			}
 			var exp struct {

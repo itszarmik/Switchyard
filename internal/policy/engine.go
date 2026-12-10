@@ -3,12 +3,16 @@ package policy
 import (
 	"errors"
 	"fmt"
-	"path"
+	"maps"
+	"net/textproto"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"switchyard/internal/config"
+	"switchyard/internal/policy/expr"
+	"switchyard/internal/policy/glob"
 )
 
 // defaultPolicyID is the policy a tenant without a policy uses, if defined.
@@ -36,6 +40,9 @@ type Engine struct {
 	defaultProfile string
 	policies       map[string]*compiled
 	builtin        *compiled
+	// config holds the configuration's own policies, by id: an overlay
+	// (WithPolicies) adds the database's to policies, never here.
+	config map[string]*compiled
 }
 
 // compiled is a policy with its defaults applied and its money converted.
@@ -65,11 +72,33 @@ type compiled struct {
 	// maxSelectableQuality is the highest min_quality among the profiles
 	// callers may select, the most X-Switchyard-Min-Quality may ask for.
 	maxSelectableQuality float64
+	// hash is the policy's content hash (config.PolicyHash), chain its
+	// inheritance chain, and owner the tenant a tenant policy belongs to
+	// ("" for every other policy). src is the flattened policy it was
+	// compiled from.
+	hash  string
+	chain []string
+	owner string
+	src   *config.Policy
+	// when reports whether a rule has a when expression, and readsTime
+	// whether one reads time.hour or time.weekday.
+	when, readsTime bool
 }
 
 // rule is a policy rule with its cost cap converted.
 type rule struct {
 	*config.Rule
+	// prog is the rule's compiled when expression, or nil.
+	prog *expr.Program
+	// model, headers and tags are the match block's globs, compiled; limit,
+	// for a rule a tenant wrote, is the longest value a glob matches
+	// (expr.MaxTenantGlobSubject), 0 for none.
+	model   *glob.Pattern
+	headers []namedGlob
+	tags    []namedGlob
+	limit   int
+	// tenant reports whether a tenant wrote the rule (DESIGN §13.4).
+	tenant bool
 	// capNano is the rule's max_cost_per_request_usd in nano-USD, or 0
 	// when the rule keeps the policy's cap.
 	capNano int64
@@ -95,6 +124,7 @@ func New(cfg *config.Config) (*Engine, error) {
 		profiles:       make(map[string]config.Profile, len(profiles)),
 		defaultProfile: cfg.Routing.DefaultProfile,
 		policies:       make(map[string]*compiled, len(cfg.Policies)),
+		config:         make(map[string]*compiled, len(cfg.Policies)),
 	}
 	for name, p := range profiles {
 		if p.Objective == "" {
@@ -121,6 +151,11 @@ func New(cfg *config.Config) (*Engine, error) {
 		hedging:        config.HedgingPolicyWithDefaults(config.HedgingPolicy{}),
 	}
 	e.builtin.maxSelectableQuality = e.maxQuality(e.allowed(e.builtin))
+	e.builtin.hash = config.ContentHash(&config.Policy{
+		Substitution: config.Substitution{Mode: SubstitutionPinned, MaxQualityDrop: config.DefaultMaxQualityDrop},
+		RoutingMode:  ModeEnforce, OnUnmet: OnUnmetBestEffort, TenantEndpoints: config.TenantEndpointsAllow,
+		Cache: e.builtin.cache, PromptCache: e.builtin.promptCache, Hedging: e.builtin.hedging,
+	}, e.profiles, e.defaultProfile)
 	for i := range cfg.Policies {
 		c, err := e.compile(&cfg.Policies[i])
 		if err != nil {
@@ -131,7 +166,7 @@ func New(cfg *config.Config) (*Engine, error) {
 			errs = append(errs, fmt.Errorf("policy %q is defined twice", c.id))
 			continue
 		}
-		e.policies[c.id] = c
+		e.policies[c.id], e.config[c.id] = c, c
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, fmt.Errorf("policy: %w", err)
@@ -164,6 +199,12 @@ func (e *Engine) compile(p *config.Policy) (*compiled, error) {
 		hedging:         config.HedgingPolicyWithDefaults(p.Hedging),
 		// noTenantEndpoints is tenant_endpoints: deny; allow is the default.
 		noTenantEndpoints: p.TenantEndpoints == config.TenantEndpointsDeny,
+		hash:              config.ContentHash(p, e.profiles, e.defaultProfile),
+		chain:             p.Meta.Chain,
+		src:               p,
+	}
+	if tn, _, ok := config.TenantPolicyOf(p.ID); ok {
+		c.owner = tn
 	}
 	if p.Substitution.Mode == "" && p.Substitution.MaxQualityDrop == 0 {
 		// Not loaded through config.Load, which always sets the mode.
@@ -175,6 +216,23 @@ func (e *Engine) compile(p *config.Policy) (*compiled, error) {
 	}
 	for i := range p.Rules {
 		r := rule{Rule: &p.Rules[i], capNano: priceNano(p.Rules[i].Set.MaxCostPerRequestUSD)}
+		r.tenant = config.TenantAuthored(p.ID, &p.Rules[i])
+		if r.tenant {
+			r.limit = expr.MaxTenantGlobSubject
+		}
+		if err := r.compileMatch(); err != nil {
+			return nil, fmt.Errorf("policy %q: rule %s: %w", p.ID, r.Name, err)
+		}
+		quality := config.IsQualityRule(&r.Match)
+		if r.WhenExpr != "" {
+			prog, err := expr.CompileWith(r.WhenExpr, expr.Options{Tenant: r.tenant})
+			if err != nil {
+				return nil, fmt.Errorf("policy %q: rule %s: when: %w", p.ID, r.Name, err)
+			}
+			r.prog, c.when = prog, true
+			c.readsTime = c.readsTime || prog.ReadsTime()
+			quality = quality || prog.ReadsContent()
+		}
 		if s := p.Rules[i].Set.Cache; s != nil {
 			c := config.CachePolicyWithDefaults(*s)
 			r.cache = &c
@@ -188,7 +246,7 @@ func (e *Engine) compile(p *config.Policy) (*compiled, error) {
 			r.hedging = &h
 		}
 		refs = append(refs, struct{ what, name string }{"rule " + r.Name + " profile", r.Set.Profile})
-		if !config.IsQualityRule(&r.Match) {
+		if !quality {
 			c.governance = append(c.governance, r)
 			continue
 		}
@@ -241,10 +299,21 @@ func (e *Engine) SelectableProfiles(tenant config.Tenant, keyID string) ([]strin
 	if err != nil {
 		return nil, err
 	}
-	if pol.baseline == "" {
+	if pol.owner == "" {
+		if pol.baseline == "" {
+			return nil, nil
+		}
+		return e.allowed(pol), nil
+	}
+	parent, err := e.tenantBase(tenant)
+	if err != nil {
+		return nil, err
+	}
+	if parent.baseline == "" {
 		return nil, nil
 	}
-	return e.allowed(pol), nil
+	child := e.allowed(pol)
+	return slices.DeleteFunc(e.allowed(parent), func(n string) bool { return !slices.Contains(child, n) }), nil
 }
 
 // TenantEndpointsAllowed reports whether the base policy of the key keyID
@@ -253,6 +322,10 @@ func (e *Engine) SelectableProfiles(tenant config.Tenant, keyID string) ([]strin
 // cannot be resolved.
 func (e *Engine) TenantEndpointsAllowed(tenant config.Tenant, keyID string) bool {
 	pol, err := e.base(tenant, keyID)
+	if err == nil && pol.owner != "" {
+		// tenant_endpoints is the operator's (DESIGN §13.4).
+		pol, err = e.tenantBase(tenant)
+	}
 	return err == nil && !pol.noTenantEndpoints
 }
 
@@ -324,16 +397,52 @@ func (e *Engine) resolve(tenant config.Tenant, keyID string, r Request, soft str
 	if err != nil {
 		return Effective{}, err
 	}
+	if keyID == "" {
+		keyID = r.KeyID
+	}
+	if pol.owner == "" {
+		hv, err := parseHeaders(r.Headers)
+		if err != nil {
+			return Effective{}, err
+		}
+		eff, _, err := e.resolveWith(pol, keyID, &r, soft, hv)
+		return eff, err
+	}
+	// A tenant policy: the operator's policy for the tenant, tightened by
+	// the tenant's (DESIGN §13.4).
+	parent, err := e.tenantBase(tenant)
+	if err != nil {
+		return Effective{}, err
+	}
+	// The headers are parsed once per request: each lookup is a pass over
+	// every header the request sends.
 	hv, err := parseHeaders(r.Headers)
 	if err != nil {
 		return Effective{}, err
 	}
+	pe, forced, err := e.resolveWith(parent, keyID, &r, soft, hv)
+	if err != nil {
+		return Effective{}, err
+	}
+	ce, _, err := e.resolveWith(pol, keyID, &r, soft, hv)
+	if err != nil {
+		return Effective{}, err
+	}
+	return tightenTenant(e, parent, pe, ce, forced, soft, hv), nil
+}
+
+// resolveWith resolves r under the compiled policy pol, from the key
+// keyID, with soft the budget's soft profile or "" (see Resolve). It also
+// reports whether the profile in force was forced on the request: by the
+// soft profile or by the governance rule in force. hv are r's parsed
+// policy headers.
+func (e *Engine) resolveWith(pol *compiled, keyID string, r *Request, soft string, hv headerValues) (Effective, bool, error) {
 	var warnings []string
 
 	requested, fromHeader := "", false
 	if r.Profile != "" {
 		if exists, ok := e.selectable(pol, r.Profile); !ok {
-			return Effective{}, profileError(r.Profile, exists, e.allowed(pol))
+			return Effective{}, false, profileError(r.Profile, exists, e.allowed(pol))
 		}
 		requested = r.Profile
 	}
@@ -351,11 +460,10 @@ func (e *Engine) resolve(tenant config.Tenant, keyID string, r Request, soft str
 		}
 	}
 
-	if keyID == "" {
-		keyID = r.KeyID
-	}
-	gov := firstMatch(pol.governance, &r, keyID, requested)
-	qual := firstMatch(pol.quality, &r, keyID, requested)
+	m := matcher{pol: pol, keyID: keyID, requested: requested}
+	gov := m.first(pol.governance, r)
+	qual := m.first(pol.quality, r)
+	m.release()
 
 	var profile string
 	switch {
@@ -380,7 +488,7 @@ func (e *Engine) resolve(tenant config.Tenant, keyID string, r Request, soft str
 	}
 	prof, ok := e.profiles[profile]
 	if !ok {
-		return Effective{}, fmt.Errorf("policy: profile %q is not defined", profile)
+		return Effective{}, false, fmt.Errorf("policy: profile %q is not defined", profile)
 	}
 	ceiling, ceilingWarning := pol.maxSelectableQuality, warnMinQualityCeiling
 	if soft != "" {
@@ -388,8 +496,10 @@ func (e *Engine) resolve(tenant config.Tenant, keyID string, r Request, soft str
 	}
 
 	eff := Effective{
-		PolicyID: pol.id,
-		Profile:  profile,
+		PolicyID:    pol.id,
+		PolicyHash:  pol.hash,
+		PolicyChain: pol.chain,
+		Profile:     profile,
 		Constraints: Constraints{
 			MinQuality: prof.MinQuality,
 			Objective:  prof.Objective,
@@ -420,18 +530,81 @@ func (e *Engine) resolve(tenant config.Tenant, keyID string, r Request, soft str
 	}
 	warnings = append(warnings, tighten(&eff, hv, ceiling, ceilingWarning)...)
 	eff.Warnings = warnings
-	return eff, nil
+	return eff, soft != "" || gov != nil && gov.Set.Profile != "", nil
 }
 
-// firstMatch returns the first of rules whose conditions all hold for r
-// (see ruleMatches), or nil.
-func firstMatch(rules []rule, r *Request, keyID, requested string) *rule {
+// envPool holds the environments of when expressions, so that evaluating
+// one allocates nothing: an expression's closures take the environment by
+// pointer, which would otherwise escape to the heap on every request.
+var envPool = sync.Pool{New: func() any { return new(expr.Env) }}
+
+// matcher finds the first matching rule of a layer for one request,
+// filling the environment of when expressions once, on the first rule
+// that has one.
+//
+// The request is passed to each call rather than kept in the matcher:
+// escape analysis does not tell a struct's fields apart, and the strings
+// that go into the pooled environment would otherwise take the request
+// to the heap with them.
+type matcher struct {
+	pol              *compiled
+	keyID, requested string
+	env              *expr.Env
+}
+
+// first returns the first of rules whose conditions all hold (see
+// matchFailure) and whose when expression, if any, holds, or nil.
+func (m *matcher) first(rules []rule, r *Request) *rule {
 	for i := range rules {
-		if ruleMatches(&rules[i].Match, r, keyID, requested) {
-			return &rules[i]
+		ru := &rules[i]
+		if ru.matchFailure(r, m.keyID, m.requested) != "" {
+			continue
 		}
+		if ru.prog != nil && !ru.prog.Eval(m.environment(r)) {
+			continue
+		}
+		return ru
 	}
 	return nil
+}
+
+// environment returns the request's expression environment, filling it
+// from the pool on first use.
+func (m *matcher) environment(r *Request) *expr.Env {
+	if m.env == nil {
+		m.env = envPool.Get().(*expr.Env)
+		fillEnv(m.env, m.pol, r, m.keyID, m.requested)
+	}
+	return m.env
+}
+
+// release returns the environment to the pool, cleared so that it keeps
+// no request data alive.
+func (m *matcher) release() {
+	if m.env != nil {
+		*m.env = expr.Env{}
+		envPool.Put(m.env)
+		m.env = nil
+	}
+}
+
+// fillEnv fills env with the facts of r from the key keyID, requested
+// being the profile the request selected; the clock only when one of
+// pol's expressions reads it.
+func fillEnv(env *expr.Env, pol *compiled, r *Request, keyID, requested string) {
+	*env = expr.Env{
+		Model: r.Model, Profile: requested, Task: r.Task, Difficulty: r.Difficulty,
+		KeyID: keyID, KeyTags: r.KeyTags, Tags: r.Tags, Header: r.Headers,
+		Stream: r.Stream, HasTools: r.HasTools, HasImages: r.HasImages, EstInputTokens: r.EstInputTokens,
+	}
+	if pol.readsTime {
+		now := r.Now
+		if now.IsZero() {
+			now = time.Now()
+		}
+		now = now.UTC()
+		env.Hour, env.Weekday = now.Hour(), int(now.Weekday())
+	}
 }
 
 // Known reports whether the base policy of tenant's key keyID is
@@ -459,7 +632,31 @@ func (e *Engine) base(tenant config.Tenant, keyID string) (*compiled, error) {
 		return e.builtin, nil
 	}
 	p := e.policies[id]
-	if p == nil {
+	if p == nil || p.owner != "" && p.owner != tenant.ID {
+		// Another tenant's policy is as unknown as a missing one.
+		return nil, fmt.Errorf("policy: tenant %q uses unknown policy %q", tenant.ID, id)
+	}
+	if p.owner != "" {
+		if _, err := e.tenantBase(tenant); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+// tenantBase returns the policy the operator assigned to tenant, which
+// its own policies tighten: the tenant's policy, else the policy named
+// "default", else the built-in policy. A tenant policy cannot be one.
+func (e *Engine) tenantBase(tenant config.Tenant) (*compiled, error) {
+	id := tenant.Policy
+	if id == "" {
+		if p := e.policies[defaultPolicyID]; p != nil {
+			return p, nil
+		}
+		return e.builtin, nil
+	}
+	p := e.policies[id]
+	if p == nil || p.owner != "" {
 		return nil, fmt.Errorf("policy: tenant %q uses unknown policy %q", tenant.ID, id)
 	}
 	return p, nil
@@ -567,41 +764,127 @@ func tighten(eff *Effective, hv headerValues, ceiling float64, ceilingWarning st
 	return warnings
 }
 
-// ruleMatches reports whether every condition of m holds for r, from the
-// key keyID, with requested the profile the request selected ("" for
-// none). Header names match case-insensitively; header and tag values match
-// their globs case-sensitively.
-func ruleMatches(m *config.RuleMatch, r *Request, keyID, requested string) bool {
+// namedGlob is a header's or a tag's compiled glob.
+type namedGlob struct {
+	name string
+	// canon is a header's canonical name (net/http's form), which a
+	// request's headers are looked up by.
+	canon string
+	pat   *glob.Pattern
+}
+
+// compileMatch compiles the rule's match globs.
+func (ru *rule) compileMatch() error {
+	m := &ru.Match
+	var err error
+	if m.Model != "" {
+		if ru.model, err = glob.Compile(m.Model); err != nil {
+			return fmt.Errorf("match.model: %w", err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.Header)) {
+		g, err := glob.Compile(m.Header[name])
+		if err != nil {
+			return fmt.Errorf("match.header: %w", err)
+		}
+		ru.headers = append(ru.headers, namedGlob{name: name, canon: textproto.CanonicalMIMEHeaderKey(name), pat: g})
+	}
+	for _, k := range slices.Sorted(maps.Keys(m.Tags)) {
+		g, err := glob.Compile(m.Tags[k])
+		if err != nil {
+			return fmt.Errorf("match.tags: %w", err)
+		}
+		ru.tags = append(ru.tags, namedGlob{name: k, pat: g})
+	}
+	return nil
+}
+
+// globMatch reports whether s matches g, within the rule's limit on what a
+// tenant's glob reads.
+func (ru *rule) globMatch(g *glob.Pattern, s string) bool {
+	return (ru.limit == 0 || len(s) <= ru.limit) && g.Match(s)
+}
+
+// headerMatches reports whether some value of the header in h matches g.
+// The header is looked up by its canonical name, the form net/http gives
+// every request header: one map lookup, however many headers a request
+// sends (review round 2, A10). An operator's rule also matches a
+// differently cased key of a map built by hand (names match
+// case-insensitively); a tenant's never scans the map. For a rule a
+// tenant wrote, a header whose values add up to more than the rule's
+// limit matches nothing, so the glob work per condition stays bounded
+// however many values a request sends.
+func (ru *rule) headerMatches(h map[string][]string, ng *namedGlob) bool {
+	vs, ok := h[ng.canon]
+	if !ok && !ru.tenant {
+		for k, kvs := range h {
+			if headerNameEqual(k, ng.name) {
+				vs = append(vs[:len(vs):len(vs)], kvs...)
+			}
+		}
+	}
+	if ru.limit > 0 {
+		total := 0
+		for _, v := range vs {
+			total += len(v)
+		}
+		if total > ru.limit {
+			return false
+		}
+	}
+	for _, v := range vs {
+		if ru.globMatch(ng.pat, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchFailure returns the first condition of the rule's match block that
+// fails for r, from the key keyID, with requested the profile the request
+// selected ("" for none), or "" when all hold. Header names match
+// case-insensitively; header and tag values match their globs
+// case-sensitively.
+func (ru *rule) matchFailure(r *Request, keyID, requested string) string {
+	m := &ru.Match
 	switch {
-	case m.Model != "" && !glob(m.Model, r.Model),
-		m.Profile != "" && m.Profile != requested,
-		m.Task != "" && m.Task != r.Task,
-		m.DifficultyGte > 0 && r.Difficulty < m.DifficultyGte,
-		m.DifficultyLt > 0 && r.Difficulty >= m.DifficultyLt,
-		m.Key != "" && m.Key != keyID,
-		!boolMatches(m.Stream, r.Stream),
-		!boolMatches(m.HasTools, r.HasTools),
-		!boolMatches(m.HasImages, r.HasImages),
-		m.EstInputTokensGte > 0 && r.EstInputTokens < m.EstInputTokensGte:
-		return false
+	case ru.model != nil && !ru.globMatch(ru.model, r.Model):
+		return "match.model"
+	case m.Profile != "" && m.Profile != requested:
+		return "match.profile"
+	case m.Task != "" && m.Task != r.Task:
+		return "match.task"
+	case m.DifficultyGte > 0 && r.Difficulty < m.DifficultyGte:
+		return "match.difficulty_gte"
+	case m.DifficultyLt > 0 && r.Difficulty >= m.DifficultyLt:
+		return "match.difficulty_lt"
+	case m.Key != "" && m.Key != keyID:
+		return "match.key"
+	case !boolMatches(m.Stream, r.Stream):
+		return "match.stream"
+	case !boolMatches(m.HasTools, r.HasTools):
+		return "match.has_tools"
+	case !boolMatches(m.HasImages, r.HasImages):
+		return "match.has_images"
+	case m.EstInputTokensGte > 0 && r.EstInputTokens < m.EstInputTokensGte:
+		return "match.est_input_tokens_gte"
 	}
 	for _, t := range m.KeyTags {
 		if !slices.Contains(r.KeyTags, t) {
-			return false
+			return "match.key_tags"
 		}
 	}
-	for name, g := range m.Header {
-		if !slices.ContainsFunc(headerValuesOf(r.Headers, name), func(v string) bool { return glob(g, v) }) {
-			return false
+	for i := range ru.headers {
+		if !ru.headerMatches(r.Headers, &ru.headers[i]) {
+			return "match.header"
 		}
 	}
-	for k, g := range m.Tags {
-		v, ok := r.Tags[k]
-		if !ok || !glob(g, v) {
-			return false
+	for _, t := range ru.tags {
+		if v, ok := r.Tags[t.name]; !ok || !ru.globMatch(t.pat, v) {
+			return "match.tags"
 		}
 	}
-	return true
+	return ""
 }
 
 // boolMatches reports whether v holds for a condition c of "", "true" or
@@ -615,11 +898,4 @@ func boolMatches(c string, v bool) bool {
 	default:
 		return true
 	}
-}
-
-// glob reports whether s matches the path.Match pattern g. A malformed
-// pattern, which validation rejects, matches nothing.
-func glob(g, s string) bool {
-	ok, err := path.Match(g, s)
-	return err == nil && ok
 }

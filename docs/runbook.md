@@ -64,6 +64,8 @@ prompts, responses, API keys, the admin token, DSNs or Redis passwords.
 - Money: [Budget exhausted](#budget-exhausted) ·
   [Usage events dropped](#usage-events-dropped) ·
   [Prompt cache hit rate low / affinity errors](#prompt-cache-hit-rate-low--affinity-errors)
+- Policies: [Rolling out a policy change](#rolling-out-a-policy-change) ·
+  [A policy skipped after a reload](#a-policy-skipped-after-a-reload)
 - The gateway: [Config reload failed](#config-reload-failed) ·
   [Catalog price change failed](#catalog-price-change-failed) ·
   [Gateway overhead high](#gateway-overhead-high) ·
@@ -893,6 +895,123 @@ deployment, ties by latency), and providers may still cache on their own.
    client's markers, forwarded as written; the gateway adds none to a
    request that has its own.
 
+## Rolling out a policy change
+
+A database policy change (DESIGN §13.5) reaches every replica within the
+control plane's sync, usually milliseconds, and applies to the next
+request: there is no canary of its own. To roll one out safely:
+
+1. **Dry run.** `PUT /admin/v1/policies/{id}?dry_run=true` (or `POST` for a
+   new one) validates the body against the configuration in force and
+   answers the flattened policy, its `chain` and content `hash`, and
+   `warnings`, storing nothing. Read `flattened`: it is what requests will
+   get, inherited fields included.
+2. **Try it on one key.** Create the change as a new policy that `extends`
+   the current one (or a copy), assign it to one key
+   (`PATCH /admin/v1/keys/{id}` `{"policy": "…"}`), and explain a request
+   as that key with `POST /admin/v1/explain` (`{"tenant": …, "key": …,
+   "headers": {…}, "request": {…}}`, admin token, no API key needed): the
+   answer shows `policy_chain`, `policy_hash` and a `rule_trace` with each
+   rule's outcome (matched, applied, or the first condition that failed,
+   the operator's rules included), as the live directory routes it. Watch
+   that key's traffic (`switchyard_route_decisions_total`, the usage
+   report).
+3. **Move the traffic.** Point the tenants (`PATCH /admin/v1/tenants/{id}`)
+   at the new policy, or replace the old one's body with `PUT` and its
+   `ETag` in `If-Match`; then move the trial key back.
+4. **Roll back** by putting the previous body back (`GET` it first and keep
+   it) or by pointing the tenants back. A policy cannot be deleted while a
+   tenant, key or child policy names it (`409 policy_in_use` lists them).
+
+**Before you start:** roll every replica out to the same version before
+using policy fields a release adds: a replica that does not know a field
+skips the policy that uses it (`unreadable`) and its tenants' keys are
+refused there. A `PUT` that would invalidate policies extending the one you
+change answers `409 policy_breaks_children` with their ids (the dry run
+lists them as `breaks_children`); fix them first, or pass `?force=true`
+knowing they will be skipped. That check reads this replica's directory
+and is best effort (a child just created on another replica may be
+missing): the directory build is the authority, and skips any child the
+change invalidates with a reason and a log line (below).
+
+**Moving a configuration policy to the database.** A tenant or key that
+names an id no policy defines fails closed, and creating a database
+policy with an id that tenants, keys or policies already name answers
+`409 policy_id_referenced` listing them, so that none silently starts
+routing by it. To move policy `gold` from the configuration to the
+database, either create it under a new id (`gold-db`), repoint the
+tenants and keys, then remove `gold` from the configuration (no window);
+or remove `gold` from the configuration, reload, and at once `POST
+/admin/v1/policies?adopt=true` with `{"id": "gold", …}` (its tenants are
+refused in between; the audit line says `adopt: true`).
+
+**A tenant's rules on headers.** A tenant's globs never match a value
+over 4 KiB, and end users choose their headers, so a rule that tightens
+only when a header matches can be avoided by padding the header. Tenants
+should tighten unless the header is present and matches (`"when":
+"!glob(header(\"X-Team\"), \"payments-*\")"`), never the other way
+round.
+
+Cached auto-routed answers are keyed by the policy's content hash, so
+after any edit of a policy or an ancestor they miss once and fill again;
+expect a dip in the cache hit rate for that traffic. Edits of a
+configuration policy that database policies extend change their hashes
+too, and are checked against them at the next directory build (below).
+
+## A policy skipped after a reload
+
+**Symptom.** After a config reload, or a policy write, some tenants' keys
+answer `401 invalid_api_key`.
+
+**Signal.** `switchyard_policy_skipped{policy, reason}` above 0 (an
+operator policy by id; every tenant policy under `tenant_policy`); a WARN
+line `control plane: a database policy is skipped` with the policy id, the
+`reason` and the first `problem`; the policy's `skipped` in
+`GET /admin/v1/policies/{id}` (or `…/tenants/{id}/policies/{name}`), and
+`skipped: dangling_policy` on the tenants and keys that name it.
+
+**Impact.** Fail closed: tenants and keys that name a skipped policy cannot
+authenticate until it validates again. Other tenants are unaffected.
+
+**Reasons.**
+
+- `invalid_policy`: the policy, flattened, no longer validates against the
+  configuration in force: a reload removed a profile, a model, the
+  embedding model, or the judge it uses. The log line's `problem` names the
+  field.
+- `bad_extends`: an ancestor is missing, skipped itself, out of scope, or
+  the chain became a cycle or deeper than 4 (a configuration policy it
+  extends now extends others).
+- `id_collision`: the configuration now defines a policy with the same id;
+  the configuration's wins, and whatever names the id uses it. Delete the
+  stale row with `DELETE /admin/v1/policies/{id}?source=database`, which
+  is not refused by those references, but only once every replica runs
+  the configuration that defines the id: during a rolling reload, a
+  replica still on the old configuration routes those tenants by the row,
+  and deleting it leaves them failing closed there until it reloads.
+- `dangling_tenant`: a tenant policy whose tenant is not in the directory.
+- `unreadable`: the stored body uses a field this replica's version does
+  not know (a newer replica wrote it): finish the rollout.
+
+**Not skipped, degraded.** `switchyard_policy_degraded{policy,
+reason="feature_not_enabled"}` counts database policies this replica
+compiles with a feature off (the exact cache's shared store, the semantic
+cache, shadow sampling or prompt-cache affinity) because it did not start
+with it, with a WARN line naming the features. Their tenants keep working,
+without the feature on this replica; give the replicas the same
+configuration and restart them to turn it on everywhere.
+
+**Policies turned off.** With `control_plane.policies.enabled: false`
+(restart-only), no database policy is in force: every tenant and key that
+names one is refused (`skipped: dangling_policy`). Point them at
+configuration policies, or turn the flag back on.
+
+**What to do.** Either put back what the reload removed and reload, or fix
+the policy: `PUT` a body that validates (try `?dry_run=true` first), or
+point its tenants and keys at another policy. For `id_collision`, recreate
+the database policy under another id and move its referrers. The skip
+clears on the next directory build, at once on every replica.
+
 ## Config reload failed
 
 **Symptom.** A config change does not take effect. `POST /admin/v1/reload`
@@ -928,7 +1047,10 @@ now differ (compare `config_version` across `/readyz` responses).
    response cache when none was on at startup (`policies[].cache`).
    Everything else applies at once: tenants and keys, the admin token,
    policies, the catalog, aliases, routing, budgets, cache policies, rate
-   limits (`rate_limit` and `rate_limits.*`) and quality overrides.
+   limits (`rate_limit` and `rate_limits.*`) and quality overrides. A
+   reload also revalidates the database's policies: one it invalidates is
+   skipped (see [A policy skipped after a reload](#a-policy-skipped-after-a-reload)).
+   `control_plane.policies.enabled` needs a restart.
 
 **Startup-only parts.** The semantic cache's embedder and the shadow
 runner's judge and comparison calls keep the adapters built at startup,

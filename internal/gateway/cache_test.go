@@ -592,8 +592,18 @@ func TestWritePool(t *testing.T) {
 func TestCacheTarget(t *testing.T) {
 	auto := &routed{auto: true, requested: "auto:cheap"}
 	auto.eff.Profile, auto.eff.PolicyID = "cheap", "default"
-	if got := cacheTarget(auto); got != "auto:cheap@default#q=0,t=0,c=0" {
+	if got := cacheTarget(auto); got != "auto:cheap@default#h=#q=0,t=0,c=0" {
 		t.Errorf("auto target %q", got)
+	}
+	// The policy's content hash, and a tenant policy's base's, are part
+	// of an auto key: editing a policy or an ancestor changes it.
+	auto.eff.PolicyHash = "0123456789abcdef"
+	edited := *auto
+	edited.eff.PolicyHash = "fedcba9876543210"
+	tenant := *auto
+	tenant.eff.BaseHash = "1111111111111111"
+	if a, b, c := cacheTarget(auto), cacheTarget(&edited), cacheTarget(&tenant); a == b || a == c || b == c {
+		t.Errorf("targets do not follow the hashes: %q %q %q", a, b, c)
 	}
 	if got := cacheTarget(&routed{requested: "m"}); got != "m" {
 		t.Errorf("model target %q", got)

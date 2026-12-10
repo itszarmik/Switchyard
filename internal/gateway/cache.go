@@ -240,12 +240,18 @@ func parseCacheHeader(h http.Header) (string, *Error) {
 // store; a downgraded answer is never written (see cacheEntry). A concrete
 // model's key needs none of these: the model is fixed, and entryAllowed
 // checks the entry's deployment against the request's policy.
+//
+// The policy is named by its id and the content hash of its flattened
+// body (and, for a tenant policy, of the base it tightens), so editing a
+// policy or any of its ancestors never serves an entry routed under the
+// old rules (DESIGN §13).
 func cacheTarget(rt *routed) string {
 	if !rt.auto {
 		return rt.requested
 	}
 	c := &rt.eff.Constraints
 	return "auto:" + rt.eff.Profile + "@" + rt.eff.PolicyID +
+		"#h=" + rt.eff.PolicyHash + rt.eff.BaseHash +
 		"#q=" + strconv.FormatFloat(c.QualityFloor, 'g', -1, 64) +
 		",t=" + strconv.FormatInt(c.MaxTTFT.Milliseconds(), 10) +
 		",c=" + strconv.FormatInt(rt.eff.MaxCostPerRequestNano, 10)

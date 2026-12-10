@@ -147,13 +147,13 @@ type byokState struct {
 
 // newByok returns the BYOK state of rec's caller, or nil when its byok is
 // off and it has no endpoints (DESIGN §17.3).
-func (g *snapshot) newByok(ctx context.Context, rec *record) *byokState {
+func (g *snapshot) newByok(ctx context.Context, rec *record, dir *controlplane.Directory) *byokState {
 	t := rec.caller
 	if t == nil {
 		return nil
 	}
 	on := t.BYOK != "" && t.BYOK != config.BYOKOff
-	ov, dir := g.overlayDir(t.ID)
+	ov, dir := g.overlayIn(dir, t.ID)
 	if !on && ov == nil {
 		return nil
 	}
@@ -229,6 +229,14 @@ func (b *byokState) useCredential(s *credSlot, c *controlplane.Credential) {
 	// Health is kept under the key's payload, not the row's version, so a
 	// rewrap keeps it (P16 review A20).
 	s.id, s.version = c.Key(), c.Fingerprint()
+	s.lim = b.g.credLimit(c)
+	if b.dryRun {
+		// Explain never needs the plaintext key, so it never decrypts one
+		// (review round 3): a caller with an API key or a tenant admin
+		// token cannot make the gateway call the KMS at will. The
+		// credential is taken as usable, its health still applying.
+		return
+	}
 	key, err := b.g.resolveCredential(b.ctx, c)
 	if err != nil {
 		s.reason, s.cause = reasonCredentialUnavailable, unavailableCause(err)
@@ -236,7 +244,6 @@ func (b *byokState) useCredential(s *credSlot, c *controlplane.Credential) {
 			"provider", s.provider, "credential_id", c.ID, "error", err)
 	}
 	s.key = key
-	s.lim = b.g.credLimit(c)
 }
 
 // endpointSlot fills s, the slot of a tenant endpoint's provider: the

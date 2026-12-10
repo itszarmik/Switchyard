@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"switchyard/internal/catalog"
+	"switchyard/internal/controlplane"
 	"switchyard/internal/router"
 	"switchyard/internal/schema"
 )
@@ -35,7 +36,9 @@ func (g *snapshot) Explain(ctx context.Context, ex Exchange) {
 		rec.respondError(ex, Info{}, berr)
 		return
 	}
-	data, rt, e := g.explain(ctx, rec, ex.Header(), body)
+	// An API key's caller sees the conditions of its own tenant's rules
+	// only (review round 1, A4/B3).
+	data, rt, e := g.explain(ctx, rec, rec.dir, ex.Header(), body, false)
 	if rt != nil {
 		rec.route, rec.requestedModel = rt, rt.requested
 	}
@@ -50,8 +53,10 @@ func (g *snapshot) Explain(ctx context.Context, ex Exchange) {
 // ExplainRequest explains how the chat completions (or Responses) request body, with the
 // request headers header, from the key keyID of tenant, would be routed:
 // the Explanation as indented JSON followed by a newline, or the error
-// ChatCompletions would answer with. It is the explain endpoint's answer;
-// switchyard route explain calls it on an Options.Offline gateway.
+// ChatCompletions would answer with. It is the operator's explanation,
+// which switchyard route explain asks for on an Options.Offline gateway:
+// its rule trace shows every rule's failing condition (TraceFull), where
+// the explain endpoint shows an API key only its own tenant's rules'.
 //
 // The caller is the key keyID of tenant in the directory in force; a key
 // the directory does not know is explained as a caller of tenant without
@@ -65,22 +70,29 @@ func (g *snapshot) ExplainRequest(ctx context.Context, tenant, keyID string, hea
 	} else if t, _, ok := dir.Tenant(tenant); ok {
 		rec.caller = t
 	}
-	data, _, e := g.explain(ctx, rec, header, body)
+	data, _, e := g.explain(ctx, rec, dir, header, body, true)
 	return data, e
 }
 
 // explain checks the request as ChatCompletions does before routing (tags,
 // body, deadline header), routes it as a dry run and encodes the full
 // decision's explanation. In observe mode that is the decision the
-// gateway would make, not the pinned one it serves.
-func (g *snapshot) explain(ctx context.Context, caller *record, header http.Header, body []byte) ([]byte, *routed, *Error) {
+// gateway would make, not the pinned one it serves. dir is the directory
+// the caller was found in, or nil to load the one in force: a request
+// loads it once (review round 2).
+func (g *snapshot) explain(ctx context.Context, caller *record, dir *controlplane.Directory, header http.Header, body []byte, operator bool) ([]byte, *routed, *Error) {
 	tags, ok := parseTags(header)
 	if !ok {
 		return nil, nil, invalidTags()
 	}
 	ex := &headerOnly{h: header}
 	rec := &record{ctx: ctx, tenant: caller.tenant, keyID: caller.keyID, tags: tags, caller: caller.caller, scopes: caller.scopes, dryRun: true}
-	rec.byok = g.newByok(ctx, rec)
+	if dir == nil {
+		dir = g.directory()
+	}
+	rec.dir = dir
+	rec.pol = g.engineIn(dir)
+	rec.byok = g.newByok(ctx, rec, dir)
 	var rr routeRequest
 	endpoint := EndpointChatCompletions
 	var shimErr *schema.RequestError
@@ -123,6 +135,16 @@ func (g *snapshot) explain(ctx context.Context, caller *record, header http.Head
 		return nil, rt, e
 	}
 	exp := rt.full.Explanation
+	// The policy's chain, content hash and rule trace (DESIGN §13): built
+	// here only, never on a request's path.
+	exp.PolicyChain, exp.PolicyHash, exp.BasePolicy = rt.eff.PolicyChain, rt.eff.PolicyHash, rt.eff.BasePolicyID
+	if rt.pol != nil && rt.preq != nil && rec.caller != nil {
+		if operator {
+			exp.RuleTrace = rt.pol.TraceFull(*rec.caller, rec.keyID, *rt.preq)
+		} else {
+			exp.RuleTrace = rt.pol.Trace(*rec.caller, rec.keyID, *rt.preq)
+		}
+	}
 	for i := range exp.Candidates {
 		c := &exp.Candidates[i]
 		if at := strings.LastIndexByte(c.Deployment, '@'); at >= 0 {

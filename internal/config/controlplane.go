@@ -69,7 +69,13 @@ func ApplyTenantDefaults(t *Tenant, explicit func(path string) bool) {
 // tenant itself), sorted by path; warnings are left out. Collisions with
 // c's own tenants, keys and hashes are not checked: they are the
 // caller's to report.
-func CheckTenant(c *Config, t *Tenant) []Problem {
+func CheckTenant(c *Config, t *Tenant) []Problem { return CheckTenantWith(c, t, nil) }
+
+// CheckTenantWith is CheckTenant with the policies extra returns (nil for
+// an unknown id), such as the control plane's database policies (DESIGN
+// §17.2), as valid policy references besides c's own. The caller decides
+// which ids extra returns for the tenant and its keys (their scope).
+func CheckTenantWith(c *Config, t *Tenant, extra func(id string) *Policy) []Problem {
 	st := newLoadState("", LoadOptions{})
 	ts := []Tenant{*t}
 	st.validateTenantEntries(ts)
@@ -80,7 +86,9 @@ func CheckTenant(c *Config, t *Tenant) []Problem {
 			st.checkRateLimit(indexPath(base+".keys", j)+".rate_limit", *l)
 		}
 	}
-	st.validatePolicyRefs(ts, configRefs(c))
+	refs := configRefs(c)
+	refs.extra = extra
+	st.validatePolicyRefs(ts, refs)
 	var out []Problem
 	for _, p := range st.problems {
 		if p.Severity != SeverityError {

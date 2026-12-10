@@ -3,12 +3,13 @@ package config
 import (
 	"fmt"
 	"math/big"
-	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
+	"switchyard/internal/policy/expr"
+	"switchyard/internal/policy/glob"
 	"switchyard/internal/quality"
 )
 
@@ -65,9 +66,9 @@ var tagKeyRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
 
 // Messages of policy validation.
 const (
-	msgUnreachableRule = "unreachable: an earlier governance rule has an empty match and always applies first"
+	msgUnreachableRule = "unreachable: an earlier governance rule has an empty match and no when, and always applies first"
 	msgNoBaseline      = "allows auto routing (no allowed_profiles restriction) but has no baseline_model; auto requests will be rejected"
-	msgQualityRuleSet  = "a quality rule (one whose match uses task, difficulty_gte, difficulty_lt or est_input_tokens_gte) may only set min_quality and prefer"
+	msgQualityRuleSet  = "a quality rule (one whose match uses task, difficulty_gte, difficulty_lt or est_input_tokens_gte, or whose when reads task, difficulty or est_input_tokens) may only set min_quality and prefer"
 )
 
 // IsQualityRule reports whether a rule with the match m is a quality rule:
@@ -92,6 +93,9 @@ type policyRefs struct {
 	policies map[string]*Policy
 	// policyPaths maps each policy id to the path of its id.
 	policyPaths map[string]string
+	// extra, when set, returns a policy that is not the configuration's,
+	// such as a database policy (CheckTenantWith), or nil.
+	extra func(id string) *Policy
 }
 
 // validateProfiles checks routing.profiles, default_profile,
@@ -182,32 +186,63 @@ func (st *loadState) validatePolicies(ps []Policy, profiles map[string]bool, mod
 		if len(refs.policyPaths) > before {
 			refs.policies[p.ID] = p
 		}
-		st.checkProfileRef(base+".profile", p.Profile, refs)
-		seen := make(map[string]bool)
-		for j, name := range p.AllowedProfiles {
-			ap := indexPath(base+".allowed_profiles", j)
-			if seen[name] {
-				st.errorAt(ap, "duplicate profile "+st.describe(ap, name))
-			}
-			seen[name] = true
-			if name == "" {
-				st.errorAt(ap, msgRequired)
-				continue
-			}
-			st.checkProfileRef(ap, name, refs)
-		}
-		st.checkGlobs(base+".allow", p.Allow)
-		st.checkGlobs(base+".deny", p.Deny)
-		st.checkGlobs(base+".prefer", p.Prefer)
-		st.checkTags(base+".require_tags", p.RequireTags)
-		st.checkSubstitution(base+".substitution", p.Substitution, false)
-		st.checkOneOf(base+".routing_mode", p.RoutingMode, RoutingModeEnforce, RoutingModeObserve)
-		st.checkBaselineModel(base+".baseline_model", p.BaselineModel, models, aliases)
-		st.checkCostCap(base+".max_cost_per_request_usd", p.MaxCostPerRequestUSD)
-		st.checkOneOf(base+".on_unmet", p.OnUnmet, OnUnmetBestEffort, OnUnmetReject)
-		st.validateRules(base, p.Rules, refs)
+		st.validatePolicy(base, p, refs, models, aliases)
 	}
 	return refs
+}
+
+// validatePolicy checks the fields of the policy at base, which is
+// flattened when it extends another, and its own rules (the ones it
+// inherits are checked with the policy that defines them). Its id is the
+// caller's to check.
+func (st *loadState) validatePolicy(base string, p *Policy, refs *policyRefs, models map[string]*Model, aliases map[string]string) {
+	st.checkProfileRef(base+".profile", p.Profile, refs)
+	seen := make(map[string]bool)
+	for j, name := range p.AllowedProfiles {
+		ap := indexPath(base+".allowed_profiles", j)
+		if seen[name] {
+			st.errorAt(ap, "duplicate profile "+st.describe(ap, name))
+		}
+		seen[name] = true
+		if name == "" {
+			st.errorAt(ap, msgRequired)
+			continue
+		}
+		st.checkProfileRef(ap, name, refs)
+	}
+	// In a tenant policy, the lists the tenant wrote are bounded; the
+	// ones it inherits from the operator's base are not (B11).
+	for _, l := range []struct {
+		leaf string
+		list []string
+		glob bool
+	}{{"allow", p.Allow, true}, {"deny", p.Deny, true}, {"prefer", p.Prefer, true}, {"require_tags", p.RequireTags, false}} {
+		st.capPatterns = st.tenantPolicy && p.TenantWrote(l.leaf)
+		st.checkTenantList(base+"."+l.leaf, l.list)
+		if l.glob {
+			st.checkGlobs(base+"."+l.leaf, l.list)
+		} else {
+			st.checkTags(base+"."+l.leaf, l.list)
+		}
+	}
+	st.capPatterns = st.tenantPolicy
+	st.checkSubstitution(base+".substitution", p.Substitution, false)
+	st.checkOneOf(base+".routing_mode", p.RoutingMode, RoutingModeEnforce, RoutingModeObserve)
+	st.checkBaselineModel(base+".baseline_model", p.BaselineModel, models, aliases)
+	st.checkCostCap(base+".max_cost_per_request_usd", p.MaxCostPerRequestUSD)
+	st.checkOneOf(base+".on_unmet", p.OnUnmet, OnUnmetBestEffort, OnUnmetReject)
+	st.validateRules(base, p.OwnRules(), refs)
+}
+
+// MaxTenantListLen is the most entries a list a tenant writes (allow,
+// deny, prefer, require_tags, in the policy or a rule's set) may have.
+const MaxTenantListLen = 64
+
+// checkTenantList reports a list a tenant wrote that is too long.
+func (st *loadState) checkTenantList(p string, list []string) {
+	if st.capPatterns && len(list) > MaxTenantListLen {
+		st.errorAt(p, fmt.Sprintf("a list in a tenant policy has at most %d entries, got %d", MaxTenantListLen, len(list)))
+	}
 }
 
 // checkGlobs reports every entry of a glob list at path that is empty or
@@ -225,8 +260,15 @@ func (st *loadState) checkGlob(p, g string) {
 		st.errorAt(p, "a glob pattern must not be empty")
 		return
 	}
-	if _, err := path.Match(g, ""); err != nil {
+	pat, err := glob.Compile(g)
+	if err != nil {
 		st.errorAt(p, "invalid glob pattern "+st.describe(p, g)+"; use *, ? and [...] as in path.Match")
+		return
+	}
+	if st.capPatterns {
+		if msg := expr.TenantPatternProblem(g, pat); msg != "" {
+			st.errorAt(p, msg)
+		}
 	}
 }
 
@@ -304,6 +346,15 @@ func (st *loadState) validateRules(base string, rules []Rule, refs *policyRefs) 
 			}
 		}
 		quality := IsQualityRule(&r.Match)
+		if r.WhenExpr != "" {
+			prog, err := expr.CompileWith(r.WhenExpr, expr.Options{Tenant: st.tenantPolicy})
+			switch {
+			case err != nil:
+				st.errorAt(rp+".when", err.Error())
+			case prog.ReadsContent():
+				quality = true
+			}
+		}
 		if unconditional != "" && !quality {
 			st.warnAt(rp, msgUnreachableRule+" ("+st.where(unconditional)+")")
 		}
@@ -314,7 +365,7 @@ func (st *loadState) validateRules(base string, rules []Rule, refs *policyRefs) 
 				st.errorAt(rp+".set."+f, msgQualityRuleSet)
 			}
 		}
-		if unconditional == "" && emptyMatch(&r.Match) {
+		if unconditional == "" && emptyMatch(&r.Match) && r.WhenExpr == "" {
 			unconditional = rp
 		}
 	}
@@ -424,6 +475,12 @@ func (st *loadState) validateRuleMatch(mp string, m *RuleMatch, refs *policyRefs
 func (st *loadState) validateOverride(sp string, o *PolicyOverride, refs *policyRefs) {
 	st.checkProfileRef(sp+".profile", o.Profile, refs)
 	st.checkUnit(sp+".min_quality", o.MinQuality)
+	for _, l := range []struct {
+		name string
+		list []string
+	}{{"prefer", o.Prefer}, {"allow", o.Allow}, {"deny", o.Deny}, {"require_tags", o.RequireTags}} {
+		st.checkTenantList(sp+"."+l.name, l.list)
+	}
 	st.checkGlobs(sp+".prefer", o.Prefer)
 	st.checkGlobs(sp+".allow", o.Allow)
 	st.checkGlobs(sp+".deny", o.Deny)
@@ -478,6 +535,11 @@ func (st *loadState) checkPolicyRef(p, name string, refs *policyRefs) (*Policy, 
 	}
 	if pol := refs.policies[name]; pol != nil {
 		return pol, p
+	}
+	if refs.extra != nil {
+		if pol := refs.extra(name); pol != nil {
+			return pol, p
+		}
 	}
 	ids := make([]string, 0, len(refs.policies))
 	for id := range refs.policies {

@@ -272,7 +272,7 @@ func TestEndpointUsesPlannedVersion(t *testing.T) {
 	if !ok {
 		t.Fatal("no caller")
 	}
-	b := e.g.current().newByok(context.Background(), &record{caller: pr.Tenant})
+	b := e.g.current().newByok(context.Background(), &record{caller: pr.Tenant}, e.g.current().directory())
 	if b == nil {
 		t.Fatal("no byok state")
 	}

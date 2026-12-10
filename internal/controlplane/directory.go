@@ -29,6 +29,8 @@ type Data struct {
 	Credentials map[string]*Credential
 	AdminTokens map[string]*AdminToken
 	Endpoints   map[string]*Endpoint
+	// Policies are the active database policies, by id.
+	Policies map[string]*Policy
 }
 
 // entry is one key of a directory.
@@ -61,6 +63,9 @@ type Directory struct {
 	// endpoints holds the database tenants' active endpoints by tenant,
 	// sorted by id.
 	endpoints map[string][]*Endpoint
+	// policies are the database policies, flattened and validated, or
+	// nil when there are none.
+	policies *PolicySet
 
 	version int64
 	// lastSync is the Unix time in nanoseconds of the Syncer's last
@@ -101,14 +106,21 @@ type BuildOptions struct {
 	// Previous is the directory this one replaces, or nil. Entries it
 	// already skipped are not logged or counted again.
 	Previous *Directory
+	// Features, when set, are the features this replica runs: a database
+	// policy that turns on one it does not run is compiled with it off and
+	// counted as degraded (feature_not_enabled). Nil runs them all.
+	Features *Features
 }
 
 // Build returns the directory of o.Config's tenants and o.Data's. The
 // configuration wins every collision: a database tenant whose id it uses
 // is skipped with its keys, and so is a database key whose id or hash it
-// uses. A database tenant or key that names a policy the configuration
-// does not define, or a tenant whose budget names an undefined soft
-// profile, is skipped too (fail closed). Each entry that starts being
+// uses. The database's policies are flattened and validated against the
+// configuration (PolicySet); one that fails is skipped with a reason. A
+// database tenant or key that names a policy neither the configuration
+// nor the valid database policies define (in its scope), or a tenant
+// whose budget names an undefined soft profile, is skipped too (fail
+// closed). Each entry that starts being
 // skipped is logged at WARN and counted in
 // switchyard_control_plane_skipped_total. Building is linear in the number
 // of keys.
@@ -181,6 +193,7 @@ func Build(o BuildOptions) *Directory {
 		}
 	}
 	if o.Data == nil {
+		o.Metrics.policiesSkipped(nil)
 		return d.finish(o)
 	}
 	d.version = o.Data.Version
@@ -189,7 +202,17 @@ func Build(o BuildOptions) *Directory {
 	for _, p := range cfg.Policies {
 		policies[p.ID] = true
 	}
-	known := func(policy string) bool { return policy == "" || policies[policy] }
+	var prevSet *PolicySet
+	if o.Previous != nil {
+		prevSet = o.Previous.policies
+	}
+	// With control_plane.policies.enabled off, the database's policies
+	// are not in force: tenants and keys that name one fail closed as
+	// dangling (review round 1, B1).
+	if cfg.ControlPlane.Policies.Enabled {
+		d.policies = buildPolicies(o, o.Data.Tenants, prevSet)
+	}
+	d.recordPolicySkips(o)
 
 	// The database's tenants, in id order, so that the budget gauge's
 	// order is stable.
@@ -202,7 +225,7 @@ func Build(o BuildOptions) *Directory {
 		switch {
 		case d.tenants[id] != nil:
 			reason = ReasonIDCollision
-		case !known(row.Policy):
+		case !policyKnown(policies, d.policies, row.Policy, ""):
 			reason = ReasonDanglingPolicy
 		case !profilesKnown(cfg, row.Budgets):
 			reason = ReasonDanglingProfile
@@ -237,7 +260,7 @@ func Build(o BuildOptions) *Directory {
 			reason = ReasonIDCollision
 		case d.byHash[sum] != nil:
 			reason = ReasonHashCollision
-		case !known(row.Policy):
+		case !policyKnown(policies, d.policies, row.Policy, row.TenantID):
 			reason = ReasonDanglingPolicy
 		}
 		if reason != "" {

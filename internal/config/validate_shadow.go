@@ -60,12 +60,7 @@ func (st *loadState) validateShadow(c *Config, models map[string]*Model) {
 		st.errorAt(base+".daily_budget_usd", why)
 	}
 
-	tags := make(map[string][]string, len(c.Providers))
-	for _, p := range c.Providers {
-		if _, dup := tags[p.ID]; !dup {
-			tags[p.ID] = p.Tags
-		}
-	}
+	tags := providerTags(c)
 	judge := c.Evaluation.Judge.Model
 	var judgeDeps []namedDeployment
 	if judge == "" {
@@ -84,22 +79,40 @@ func (st *loadState) validateShadow(c *Config, models map[string]*Model) {
 	}
 
 	for _, i := range sampling {
-		p := &c.Policies[i]
-		pp := indexPath("policies", i)
-		rate := pp + ".shadow.sample_rate"
-		if p.BaselineModel == "" {
-			st.errorAt(pp+".baseline_model", "required when shadow.sample_rate > 0: the baseline model gives the comparison answer in enforce mode")
-		} else if deps, msg := chatDeployments(p.BaselineModel, models, tags, st.now); msg == "" && !anyPermitted(p, deps) {
-			// An unknown or non-chat baseline is reported by policy
-			// validation.
-			st.errorAt(rate, "the policy's allow, deny and require_tags permit no deployment of its baseline_model "+
-				st.describe(pp+".baseline_model", p.BaselineModel)+", which shadow sampling asks for the comparison answer")
-		}
-		if len(judgeDeps) > 0 && !anyPermitted(p, judgeDeps) {
-			st.errorAt(rate, "the policy's allow, deny and require_tags permit no deployment of the judge model "+
-				st.describe(pathJudgeModel, judge)+"; shadow sampling sends this policy's prompts and answers to the judge")
+		st.checkSamplingPolicy(indexPath("policies", i), &c.Policies[i], models, tags, judge, judgeDeps)
+	}
+}
+
+// checkSamplingPolicy checks the policy at base, which samples (its
+// shadow.sample_rate is above 0): it needs a baseline model, and its
+// allow, deny and require_tags must permit a deployment of the baseline
+// model and of the judge model judge (deployed as judgeDeps).
+func (st *loadState) checkSamplingPolicy(base string, p *Policy, models map[string]*Model, tags map[string][]string, judge string, judgeDeps []namedDeployment) {
+	rate := base + ".shadow.sample_rate"
+	if p.BaselineModel == "" {
+		st.errorAt(base+".baseline_model", "required when shadow.sample_rate > 0: the baseline model gives the comparison answer in enforce mode")
+	} else if deps, msg := chatDeployments(p.BaselineModel, models, tags, st.now); msg == "" && !anyPermitted(p, deps) {
+		// An unknown or non-chat baseline is reported by policy
+		// validation.
+		st.errorAt(rate, "the policy's allow, deny and require_tags permit no deployment of its baseline_model "+
+			st.describe(base+".baseline_model", p.BaselineModel)+", which shadow sampling asks for the comparison answer")
+	}
+	if len(judgeDeps) > 0 && !anyPermitted(p, judgeDeps) {
+		st.errorAt(rate, "the policy's allow, deny and require_tags permit no deployment of the judge model "+
+			st.describe(pathJudgeModel, judge)+"; shadow sampling sends this policy's prompts and answers to the judge")
+	}
+}
+
+// providerTags returns each provider's tags by id, the first definition
+// of each.
+func providerTags(c *Config) map[string][]string {
+	tags := make(map[string][]string, len(c.Providers))
+	for _, p := range c.Providers {
+		if _, dup := tags[p.ID]; !dup {
+			tags[p.ID] = p.Tags
 		}
 	}
+	return tags
 }
 
 // namedDeployment is a deployment's id (model@provider), its tags (the

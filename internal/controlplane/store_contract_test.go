@@ -15,6 +15,7 @@ import (
 // test) must pass it, so the admin API's unit tests, which use the first,
 // say something about the second.
 func storeContract(t *testing.T, s Store) {
+	s.SetConfigPolicies(testConfigPolicy)
 	ctx := context.Background()
 	must := func(err error) {
 		t.Helper()
@@ -202,6 +203,7 @@ func storeContract(t *testing.T, s Store) {
 // configuration's entries and sets its cursors in that order, so any other
 // order would make a page skip entries.
 func pagingContract(t *testing.T, s Store) {
+	s.SetConfigPolicies(testConfigPolicy)
 	ctx := context.Background()
 	ids := []string{"ab", "a_c", "a-b", "aB", "a", "a_", "Z", "t_0a", "t-0b", "b"}
 	for _, id := range ids {

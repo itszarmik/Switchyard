@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"math/rand/v2"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -402,6 +403,12 @@ func TestExplainParityRandom(t *testing.T) {
 					}
 					continue
 				}
+				// The endpoint shows an API key only its own tenant's rule
+				// conditions; the operator's offline explanation all of
+				// them (review round 1, A4): the rest is identical.
+				failed := regexp.MustCompile(`"failed": "[^"]*"`)
+				got = failed.ReplaceAll(got, []byte(`"failed": ""`))
+				r.body = failed.ReplaceAllString(r.body, `"failed": ""`)
 				if gerr != nil || !bytes.Equal(got, []byte(r.body)) {
 					t.Fatalf("%d: %s %v differ (%v)\noffline:\n%s\nendpoint:\n%s", i, body, hdr, gerr, got, r.body)
 				}

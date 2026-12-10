@@ -490,8 +490,8 @@ func TestCacheAutoTargetConstraints(t *testing.T) {
 		rt   *routed
 		want string
 	}{
-		{"none", auto(0, 0, 0), "auto:cheap@default#q=0,t=0,c=0"},
-		{"all", auto(0.85, 1500*time.Millisecond, 50_000_000), "auto:cheap@default#q=0.85,t=1500,c=50000000"},
+		{"none", auto(0, 0, 0), "auto:cheap@default#h=#q=0,t=0,c=0"},
+		{"all", auto(0.85, 1500*time.Millisecond, 50_000_000), "auto:cheap@default#h=#q=0.85,t=1500,c=50000000"},
 		{"a concrete model has none", &routed{requested: "m"}, "m"},
 	}
 	for _, tt := range tests {

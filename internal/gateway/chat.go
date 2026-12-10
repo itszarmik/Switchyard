@@ -160,7 +160,7 @@ func chatRoute(ex Exchange, rec *record, req *schema.ChatRequest, size int) rout
 	images, inline := req.ImageParts()
 	return routeRequest{
 		model: req.Model(), header: ex.Header(), chat: req,
-		tenant: rec.tenant, keyID: rec.keyID, tags: rec.tags, caller: rec.caller, scopes: rec.scopes, byok: rec.byok,
+		tenant: rec.tenant, keyID: rec.keyID, tags: rec.tags, caller: rec.caller, scopes: rec.scopes, byok: rec.byok, pol: rec.pol,
 		size: size, images: images, inline: inline,
 		maxTokens: maxTokens, hasMax: hasMax, outputs: chatOutputs(req),
 		required: req.RequiredCapabilities(), stream: req.Stream(),

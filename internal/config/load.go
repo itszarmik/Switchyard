@@ -143,6 +143,13 @@ type position struct {
 
 // loadState carries everything one Load call accumulates.
 type loadState struct {
+	// tenantPolicy is set while CheckPolicy validates a tenant's policy:
+	// its globs and expressions are bounded (DESIGN §13.4).
+	tenantPolicy bool
+	// capPatterns is set while validating what a tenant wrote: its globs
+	// and lists are bounded (review round 2, A14/B11).
+	capPatterns bool
+
 	opts LoadOptions
 	// now is LoadOptions.Now, read once.
 	now time.Time
@@ -231,6 +238,8 @@ func (st *loadState) load(data []byte) *Config {
 	}
 	applyDefaults(cfg, st.explicit)
 	st.applyOverrides(cfg)
+	st.markPolicySets(cfg)
+	st.flattenPolicies(cfg)
 	st.validate(cfg)
 	return cfg
 }

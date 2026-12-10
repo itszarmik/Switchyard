@@ -136,6 +136,7 @@ func (st *loadState) validate(c *Config) {
 	st.validateTenantCredentials(c)
 	st.validateCredentials(c)
 	st.validateEndpoints(c)
+	st.validatePolicyLimits(c)
 	st.checkLiteralSecrets(c)
 }
 

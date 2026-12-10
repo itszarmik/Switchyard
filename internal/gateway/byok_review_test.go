@@ -136,7 +136,7 @@ func TestHedgeLateFailureGoesToCredentialHealth(t *testing.T) {
 		t.Fatal("no caller")
 	}
 	rec := &record{ctx: ctx, tenant: "pref", keyID: "k-pref", caller: p.Tenant, authenticated: true}
-	rec.byok = g.newByok(ctx, rec)
+	rec.byok = g.newByok(ctx, rec, g.directory())
 	if rec.byok.tenantSlot("a") == nil {
 		t.Fatal("pref has no credential slot for a")
 	}

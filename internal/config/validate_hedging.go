@@ -23,66 +23,64 @@ const (
 func (st *loadState) validateHedging(c *Config) {
 	enabledAt := ""
 	for i := range c.Policies {
-		p := &c.Policies[i]
-		base := indexPath("policies", i)
-		st.checkHedgingPolicy(base+".hedging", &p.Hedging)
-		if p.Hedging.Enabled && enabledAt == "" {
-			enabledAt = base + ".hedging"
-		}
-		for j := range p.Rules {
-			r := &p.Rules[j]
-			if r.Set.Hedging == nil {
-				continue
-			}
-			sp := indexPath(base+".rules", j) + ".set.hedging"
-			if IsQualityRule(&r.Match) {
-				st.errorAt(sp, msgQualityRuleSet)
-				continue
-			}
-			st.checkHedgingPolicy(sp, r.Set.Hedging)
-			if r.Set.Hedging.Enabled && enabledAt == "" {
-				enabledAt = sp
-			}
+		if at := st.checkPolicyHedging(c, indexPath("policies", i), &c.Policies[i]); enabledAt == "" {
+			enabledAt = at
 		}
 	}
 	if enabledAt != "" && c.Routing.Fallback.MaxDeployments == 1 {
 		st.warnAt(enabledAt+".enabled", "hedging is enabled but routing.fallback.max_deployments is 1, so no plan has a deployment to hedge to")
 	}
-	st.checkDeadDelays(c)
 }
 
-// checkDeadDelays warns about an enabled hedging block whose fixed delay
+// checkPolicyHedging checks the hedging blocks of the policy at base and
+// of its own rules, warns about fixed delays that can never take effect
+// under c's timeouts, and returns the path of the first block that enables
+// hedging, or "".
+func (st *loadState) checkPolicyHedging(c *Config, base string, p *Policy) string {
+	enabledAt := ""
+	st.checkHedgingPolicy(base+".hedging", &p.Hedging)
+	st.checkDeadDelay(c, base+".hedging", &p.Hedging)
+	if p.Hedging.Enabled {
+		enabledAt = base + ".hedging"
+	}
+	for j, r := range p.OwnRules() {
+		if r.Set.Hedging == nil {
+			continue
+		}
+		sp := indexPath(base+".rules", j) + ".set.hedging"
+		if RuleIsQuality(&r) {
+			st.errorAt(sp, msgQualityRuleSet)
+			continue
+		}
+		st.checkHedgingPolicy(sp, r.Set.Hedging)
+		st.checkDeadDelay(c, sp, r.Set.Hedging)
+		if r.Set.Hedging.Enabled && enabledAt == "" {
+			enabledAt = sp
+		}
+	}
+	return enabledAt
+}
+
+// checkDeadDelay warns about an enabled hedging block at path whose fixed delay
 // can never end before the attempt does: at or above
 // routing.request_timeout, or at or above the first_token timeout of every
 // provider (a stream that slow has already failed). Such a block hedges
 // nothing.
-func (st *loadState) checkDeadDelays(c *Config) {
-	check := func(path string, h *HedgingPolicy) {
-		d, ok := h.HedgeDelay()
-		if !h.Enabled || !ok {
-			return
-		}
-		if rt := c.Routing.RequestTimeout.Std(); rt > 0 && d >= rt {
-			st.warnAt(path+".delay", fmt.Sprintf("%s is at or above routing.request_timeout (%s), so no hedge ever starts", d, rt))
-			return
-		}
-		maxFT := time.Duration(0)
-		for i := range c.Providers {
-			maxFT = max(maxFT, c.Providers[i].Timeouts.FirstToken.Std())
-		}
-		if maxFT > 0 && d >= maxFT {
-			st.warnAt(path+".delay", fmt.Sprintf("%s is at or above every provider's timeouts.first_token (at most %s), so a stream fails before its hedge starts", d, maxFT))
-		}
+func (st *loadState) checkDeadDelay(c *Config, path string, h *HedgingPolicy) {
+	d, ok := h.HedgeDelay()
+	if !h.Enabled || !ok {
+		return
 	}
-	for i := range c.Policies {
-		p := &c.Policies[i]
-		base := indexPath("policies", i)
-		check(base+".hedging", &p.Hedging)
-		for j := range p.Rules {
-			if h := p.Rules[j].Set.Hedging; h != nil && !IsQualityRule(&p.Rules[j].Match) {
-				check(indexPath(base+".rules", j)+".set.hedging", h)
-			}
-		}
+	if rt := c.Routing.RequestTimeout.Std(); rt > 0 && d >= rt {
+		st.warnAt(path+".delay", fmt.Sprintf("%s is at or above routing.request_timeout (%s), so no hedge ever starts", d, rt))
+		return
+	}
+	maxFT := time.Duration(0)
+	for i := range c.Providers {
+		maxFT = max(maxFT, c.Providers[i].Timeouts.FirstToken.Std())
+	}
+	if maxFT > 0 && d >= maxFT {
+		st.warnAt(path+".delay", fmt.Sprintf("%s is at or above every provider's timeouts.first_token (at most %s), so a stream fails before its hedge starts", d, maxFT))
 	}
 }
 

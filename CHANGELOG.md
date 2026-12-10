@@ -4,6 +4,126 @@ All notable changes to Switchyard. Versions follow [Semantic
 Versioning](https://semver.org/); before 1.0, a minor version may change
 the configuration or the API.
 
+## Unreleased
+
+Policies at runtime: policies stored in Postgres and synced like keys,
+inheritance with `extends`, tenant policies that can only tighten what the
+operator assigned, and a built-in `when:` rule-expression language.
+
+### Policies at runtime (P18)
+
+- **Rule expressions.** A rule may set `when:`, an expression ANDed with
+  its `match` (package `internal/policy/expr`, no dependencies): string,
+  number, bool and list literals; the attributes `model`, `profile`,
+  `task`, `difficulty`, `key.id`, `key.tags`, `tags.<key>`,
+  `header("Name")`, `stream`, `has_tools`, `has_images`,
+  `est_input_tokens`, `time.hour` and `time.weekday` (UTC); `== != < <= >
+  >= in && || !`, `glob(s, "pattern")` and `has(...)`. Type-checked at load
+  or create time with positioned errors; at most 1,024 bytes, 32 levels and
+  128 nodes; compiled to closures and evaluated without allocating; fuzzed.
+  An expression that reads `task`, `difficulty` or `est_input_tokens` makes
+  its rule a quality rule.
+- **Inheritance.** `extends: <policy id>` for configuration and database
+  policies: set fields override, `cache`, `prompt_cache` and `hedging`
+  merge field by field, the parent's rules follow the child's; chains are
+  acyclic and at most 4 deep, flattened at load or write time.
+- **Policies in the database.** With `control_plane.policies.enabled`
+  (restart-only, off by default; limits `max_per_tenant` 20, `max_rules`
+  64, `max_operator` 500), operator policies (`/admin/v1/policies`) and
+  tenant policies `~<tenant>.<name>` (`/admin/v1/tenants/{id}/policies`,
+  also with the tenant's admin tokens) are created, replaced and deleted
+  through the admin API, with ETags, strict 64 KiB bodies, audit lines,
+  `?dry_run=true` (the flattened policy and its hash, nothing stored),
+  and `409 policy_in_use` listing the tenants, keys and policies that still
+  name one. Migration 0009 adds `cp_policies`. Every replica compiles them
+  into an engine overlay once per change, never per request; a database
+  operator policy resolves exactly as a configuration one does.
+- **Tenant policies only tighten.** For every request the tenant policy's
+  result is the operator's policy for the tenant tightened by the
+  tenant's: both allow lists must hold, denies and required tags add up,
+  caps and quality bars take the stricter value, caches, prompt-cache
+  affinity and hedging can only be turned down, and `routing_mode`,
+  `baseline_model`, shadow sampling and `tenant_endpoints` stay the
+  operator's (setting them is `400 operator_only_field`). Tenant tokens may
+  assign their own policies to their own keys; a tenant's base policy, and
+  a policy the operator assigned to a key, stay the operator's.
+- **Validation is shared.** `config.CheckPolicy` validates one policy
+  against the loaded configuration for config loading, the admin API and
+  the directory build. A database policy a reload invalidates is skipped
+  with a reason, a WARN line and `switchyard_policy_skipped{policy,
+  reason}` (tenant policies count under `tenant_policy`); its tenants and
+  keys fail closed. A database policy that turns on a feature the gateway
+  did not start with answers `400 feature_not_enabled`.
+- **Cache keys** of auto-routed answers carry the policy's content hash
+  (and a tenant policy's base's).
+- **Explain** shows `policy_chain`, `policy_hash`, `base_policy` and a
+  `rule_trace`: every rule, matched, applied, or the first condition or
+  sub-expression that failed. Built for explain only.
+
+### Hardening (P18 review)
+
+Three rounds of adversarial review; every finding is a regression test.
+
+- Inheritance: configuration policies are final once loaded, so a
+  database policy extending a configuration chain flattens exactly like
+  the same chain written in configuration. The content hash also covers
+  the definitions of the profiles a policy can select.
+- Tightening: a tenant policy never raises the quality bar above its
+  base's ceiling, or above a budget's soft profile during a downgrade. Its
+  prefer list comes before the base's. Header and profile warnings say
+  what was applied, and the access log and explain show `tenant_rule`
+  next to `matched_rule`.
+- Bounded cost for tenant-written patterns: globs use a linear-time
+  matcher with exactly `path.Match`'s results (character classes by table
+  lookup, binary search for non-ASCII). A tenant's own patterns are at
+  most 256 bytes, 16 stars and 32 class ranges, its lists at most 64
+  entries, a chain at most 32 globs and 2,048 evaluation units, and its
+  globs never read values over 4 KiB. Limits count only what the tenant
+  wrote, not its operator base. The worst valid tenant chain resolves in
+  under 1 ms, with ASCII or non-ASCII headers.
+- The router reads which deployments each policy glob matches from an
+  index built with the policies, with no per-request work, locks or
+  copies (64 star-heavy deny globs over 200 deployments: 0.18 ms per
+  decision, not 4.8 ms).
+- Explain: an API key sees the conditions of its own tenant's rules only.
+  New `POST /admin/v1/explain` lets the operator explain a request as any
+  key with the live directory and the full rule trace; a tenant admin
+  token can explain its own keys, with the API key's view. Explain never
+  decrypts a tenant's stored credential.
+- Stores check every policy reference inside the write: deleted policies
+  are refused, unknown ids are resolved against the configuration, and a
+  store never told the configuration's ids refuses them. Creating a
+  policy whose id is already named answers 409 `policy_id_referenced`
+  unless `?adopt=true`. A replace that would break child policies answers
+  409 `policy_breaks_children` unless `?force=true`. Editing a tenant's or
+  key's other fields never fails on its database policy.
+- `control_plane.policies.enabled: false` takes database policies out of
+  force (list, read and delete still work). A tenant token's `extends` is
+  limited to its base and its own policies, with one message for anything
+  else, and it sees its base's rules by name only. Dry runs are audited,
+  and `DELETE ?dry_run=true` is refused.
+- A replica that doesn't run a feature a database policy turns on
+  compiles it with the feature off (`switchyard_policy_degraded`).
+- Runtime: each snapshot holds its own policy overlay. A reload builds
+  and compiles the new directory's policies outside the directory lock,
+  before the new snapshot serves, and drops that primed overlay once it is
+  in force. A request reads the directory and the clock once.
+
+### Upgrade notes
+
+- Roll every replica out before using policy fields a release adds: an
+  older replica skips the policy (`unreadable`).
+- Cached auto-routed entries miss once after the upgrade: their keys now
+  carry the policy's content hash. Concrete-model entries are unaffected.
+- Database policies are off until `control_plane.policies.enabled: true`
+  (restart-only). With it off, nothing routes differently.
+- Migration 0009 runs at startup (a new table and indexes; no rewrite of
+  existing rows).
+- New metrics `switchyard_policy_skipped{policy, reason}` and
+  `switchyard_policy_degraded{policy, reason}`.
+- DESIGN §13 no longer lists the policy fields `budgets`, `limits` and
+  `drop_unsupported_params`, which policies never had.
+
 ## v0.10.0 (2026-12-04)
 
 Tenant endpoints: tenants route to provider endpoints they run or rent

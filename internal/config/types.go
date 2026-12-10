@@ -103,6 +103,31 @@ type ControlPlane struct {
 	// the egress policy every connection to one goes through. Changing it
 	// needs a restart.
 	Endpoints TenantEndpoints `yaml:"endpoints"`
+	// Policies configures policies stored in the database (DESIGN §13,
+	// §17.2): operator policies, managed with the operator token, and
+	// tenant policies, managed by the operator or the tenant's own admin
+	// tokens, which can only tighten the policy the operator assigned to
+	// the tenant. Changing enabled needs a restart.
+	Policies PolicyLimits `yaml:"policies"`
+}
+
+// PolicyLimits configures the policies stored in the control plane's
+// database (DESIGN §17.2).
+type PolicyLimits struct {
+	// Enabled puts the database's policies in force: the admin API
+	// creates them and the gateway routes by them. Off, they are not in
+	// force at all (tenants and keys that name one fail closed), and the
+	// admin API only lists, reads and deletes them. It needs
+	// control_plane.enabled. Default false.
+	Enabled bool `yaml:"enabled"`
+	// MaxPerTenant caps the policies of one tenant. Default 20.
+	MaxPerTenant int `yaml:"max_per_tenant"`
+	// MaxRules caps the rules of one database policy (its own, not the
+	// ones it inherits). Default 64.
+	MaxRules int `yaml:"max_rules"`
+	// MaxOperator caps the operator policies in the database. Default
+	// 500.
+	MaxOperator int `yaml:"max_operator"`
 }
 
 // TenantEndpoints configures tenant endpoints (DESIGN §17.3): a database
@@ -910,6 +935,12 @@ type AssessorConfig struct {
 type Policy struct {
 	// ID names the policy. Same rules as Provider.ID.
 	ID string `yaml:"id"`
+	// Extends names the policy this one inherits from (DESIGN §13.3):
+	// every field this policy leaves unset comes from it; the cache,
+	// prompt_cache and hedging blocks merge field by field; and the
+	// parent's rules follow this policy's own. Chains are acyclic and at
+	// most 4 extends deep. Empty means none.
+	Extends string `yaml:"extends"`
 	// Profile is the default profile for "auto" requests. Empty means
 	// routing.default_profile.
 	Profile string `yaml:"profile"`
@@ -963,6 +994,35 @@ type Policy struct {
 	// TenantEndpoints is allow or deny: whether this policy's traffic may
 	// use its tenant's own endpoints (DESIGN §17.3). Default allow.
 	TenantEndpoints string `yaml:"tenant_endpoints"`
+
+	// Meta is derived when the policy is loaded and flattened; it is not
+	// part of the YAML.
+	Meta PolicyMeta `yaml:"-"`
+}
+
+// PolicyMeta is what loading and flattening derive about a policy
+// (DESIGN §13.3).
+type PolicyMeta struct {
+	// Set holds the paths, relative to the policy, of the fields its
+	// source sets (such as "cache.exact.enabled" or
+	// "rules[0].set.hedging.budget_ratio"), while it is being flattened:
+	// from the JSON body for a database policy. Flattening copies only
+	// these from a child. Loading clears it once the config's policies
+	// are flattened.
+	Set map[string]bool
+	// Chain is the policy's inheritance chain once flattened: its own id
+	// first, then each ancestor's. Nil for a policy that extends nothing.
+	Chain []string
+	// Inherited is how many of Rules, at the end, come from ancestors.
+	Inherited int
+	// FieldFrom maps each leaf a flattened policy took from a policy that
+	// extends another to that policy's id (LeafFrom); a leaf it lacks
+	// comes from the chain's root.
+	FieldFrom map[string]string
+	// Flat marks a policy already flattened onto its ancestors (a
+	// configuration policy that extends another, once loaded): a resolver
+	// takes it as it is and never merges it onto its parent again.
+	Flat bool
 }
 
 // HedgeDelayAuto is the hedging.delay that follows the primary
@@ -1160,9 +1220,25 @@ type Substitution struct {
 
 // Rule is one policy rule.
 type Rule struct {
-	Name  string         `yaml:"name"`
-	Match RuleMatch      `yaml:"match"`
-	Set   PolicyOverride `yaml:"set"`
+	// Name names the rule, unique within its policy; route explain and
+	// the access log report it.
+	Name string `yaml:"name"`
+	// WhenExpr is a rule expression (DESIGN §13.2), ANDed with the match
+	// block, such as `glob(model, "gpt-*") && time.hour >= 22`. A rule
+	// whose expression reads task, difficulty or est_input_tokens is a
+	// quality rule.
+	WhenExpr string `yaml:"when"`
+	// Match holds when every condition it sets holds; an empty match is
+	// unconditional.
+	Match RuleMatch `yaml:"match"`
+	// Set is what the rule overrides when it applies: a zero value or a
+	// list left out keeps the policy's value.
+	Set PolicyOverride `yaml:"set"`
+
+	// From is the id of the ancestor policy the rule is inherited from,
+	// or "" for the policy's own rule. It is set by flattening, not part
+	// of the YAML.
+	From string `yaml:"-"`
 }
 
 // RuleMatch holds when every condition that is set holds. An empty match is

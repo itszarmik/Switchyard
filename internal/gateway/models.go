@@ -22,16 +22,20 @@ func (g *snapshot) ListModels(ctx context.Context) []Model {
 	aliases := g.catalog.Aliases()
 	var virtual []string
 	tenant, keyID, tenantID := config.Tenant{}, "", ""
+	// One directory load for the whole request: its caller, its policy
+	// engine and its endpoints (review round 2).
+	dir := g.directory()
 	if p, ok := auth.FromContext(ctx); ok {
 		keyID, tenantID = p.KeyID, p.TenantID
 		if p.Tenant == nil {
-			p, _ = g.directory().Caller(p.TenantID, p.KeyID)
+			p, _ = dir.Caller(p.TenantID, p.KeyID)
 		}
 		if p.Tenant != nil {
 			tenant = *p.Tenant
 		}
 	}
-	if profiles, err := g.policy.SelectableProfiles(tenant, keyID); err == nil && len(profiles) > 0 {
+	eng := g.engineIn(dir)
+	if profiles, err := eng.SelectableProfiles(tenant, keyID); err == nil && len(profiles) > 0 {
 		virtual = append(virtual, "auto")
 		for _, p := range profiles {
 			virtual = append(virtual, "auto:"+p)
@@ -51,10 +55,10 @@ func (g *snapshot) ListModels(ctx context.Context) []Model {
 	// tenant's; one that has the name of a catalog model or alias is
 	// listed once.
 	// A policy with tenant_endpoints: deny hides them.
-	if tenantID == "" || !g.policy.TenantEndpointsAllowed(tenant, keyID) {
+	if tenantID == "" || !eng.TenantEndpointsAllowed(tenant, keyID) {
 		return out
 	}
-	if ov := g.overlay(tenantID); ov != nil {
+	if ov, _ := g.overlayIn(dir, tenantID); ov != nil {
 		for _, name := range slices.Sorted(maps.Keys(ov.models)) {
 			if _, alias := aliases[name]; alias {
 				continue // listed already

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"switchyard/internal/config"
 )
@@ -24,6 +25,10 @@ models:
       - {provider: a, upstream_model: m, pricing: {input: 1, output: 2}}
       - {provider: b, upstream_model: m, pricing: {input: 1, output: 2}}
 `
+
+// ignoreHash leaves the content hash out of comparisons of Effective
+// values; TestPolicyHash covers it.
+var ignoreHash = cmpopts.IgnoreFields(Effective{}, "PolicyHash")
 
 // hash returns a well-formed key hash made of the hex digit c.
 func hash(c string) string { return "sha256:" + strings.Repeat(c, 64) }
@@ -168,7 +173,7 @@ func TestResolveBasePolicy(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Resolve: %v", err)
 			}
-			if diff := cmp.Diff(tt.want, got); diff != "" {
+			if diff := cmp.Diff(tt.want, got, ignoreHash); diff != "" {
 				t.Errorf("effective (-want +got):\n%s", diff)
 			}
 		})
@@ -187,7 +192,7 @@ func TestResolveBuiltIn(t *testing.T) {
 		Substitution: SubstitutionPinned, MaxQualityDrop: 0.05, RoutingMode: ModeEnforce, OnUnmet: OnUnmetBestEffort,
 		Cache: defaultCache, PromptCache: defaultPromptCache, Hedging: defaultHedging,
 	}
-	if diff := cmp.Diff(want, got); diff != "" {
+	if diff := cmp.Diff(want, got, ignoreHash); diff != "" {
 		t.Errorf("built-in effective (-want +got):\n%s", diff)
 	}
 	var mns *ModelNotSupportedError
@@ -445,7 +450,7 @@ func TestRuleOverrides(t *testing.T) {
 			want := base
 			want.Allow, want.Deny, want.Prefer = []string{"m@*"}, []string{"m@b"}, []string{"m@a"}
 			tt.want(&want)
-			if diff := cmp.Diff(want, got); diff != "" {
+			if diff := cmp.Diff(want, got, ignoreHash); diff != "" {
 				t.Errorf("effective (-want +got):\n%s", diff)
 			}
 		})

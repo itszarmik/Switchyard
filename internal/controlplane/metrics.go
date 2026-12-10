@@ -2,10 +2,12 @@ package controlplane
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"switchyard/internal/auth"
+	"switchyard/internal/config"
 )
 
 // Sync triggers, the trigger label of switchyard_control_plane_syncs_total.
@@ -65,6 +67,20 @@ type Metrics struct {
 	principals *prometheus.GaugeVec
 	skipped    *prometheus.CounterVec
 	stale      prometheus.Counter
+	// policySkipped counts the skipped database policies by policy
+	// (an operator policy's id, or config.LabelTenantPolicy for every
+	// tenant policy) and reason.
+	policySkipped *prometheus.GaugeVec
+	// policyDegraded counts the database policies compiled with a feature
+	// off on this replica, by policy (bucketed as policySkipped) and
+	// reason (feature_not_enabled).
+	policyDegraded *prometheus.GaugeVec
+	// gaugeMu guards the label sets the two policy gauges hold, so that an
+	// update sets the new values and deletes only the stale series, never
+	// leaving a window where a scrape reads them empty.
+	gaugeMu       sync.Mutex
+	skipSeries    map[[2]string]bool
+	degradeSeries map[[2]string]bool
 }
 
 // NewMetrics registers the control plane's metrics on reg:
@@ -99,6 +115,14 @@ func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
 			Name: "switchyard_control_plane_stale_rejections_total",
 			Help: "Database keys refused because the directory was older than control_plane.max_staleness.",
 		}),
+		policySkipped: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "switchyard_policy_skipped",
+			Help: "Database policies the directory in force skips, by policy (an operator policy's id, or tenant_policy for every tenant policy) and reason (id_collision, invalid_policy, bad_extends, dangling_tenant or unreadable). Tenants and keys that use one fail closed.",
+		}, []string{"policy", "reason"}),
+		policyDegraded: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "switchyard_policy_degraded",
+			Help: "Database policies this replica compiles with a feature off because it does not run it (reason feature_not_enabled), by policy (an operator policy's id, or tenant_policy for every tenant policy).",
+		}, []string{"policy", "reason"}),
 	}
 	for _, trigger := range []string{TriggerStart, TriggerNotify, TriggerPoll, TriggerFull, TriggerRegression} {
 		for _, result := range []string{resultOK, resultError, resultWrongInstallation} {
@@ -116,7 +140,7 @@ func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
 	if reg == nil {
 		return m, nil
 	}
-	for _, c := range []prometheus.Collector{m.version, m.syncs, m.lastSync, m.principals, m.skipped, m.stale} {
+	for _, c := range []prometheus.Collector{m.version, m.syncs, m.lastSync, m.principals, m.skipped, m.stale, m.policySkipped, m.policyDegraded} {
 		if err := reg.Register(c); err != nil {
 			return nil, fmt.Errorf("controlplane: register metrics: %w", err)
 		}
@@ -174,4 +198,53 @@ func (m *Metrics) skip(reason string) {
 	if m != nil {
 		m.skipped.WithLabelValues(reason).Inc()
 	}
+}
+
+// ReasonFeatureNotEnabled is the reason of switchyard_policy_degraded.
+const ReasonFeatureNotEnabled = "feature_not_enabled"
+
+// setSeries sets g to the counts of want by labels, then deletes the
+// series of have that want lacks, and returns want's labels.
+func setSeries(g *prometheus.GaugeVec, have map[[2]string]bool, want map[[2]string]float64) map[[2]string]bool {
+	next := make(map[[2]string]bool, len(want))
+	for k, v := range want {
+		g.WithLabelValues(k[0], k[1]).Set(v)
+		next[k] = true
+	}
+	for k := range have {
+		if !next[k] {
+			g.DeleteLabelValues(k[0], k[1])
+		}
+	}
+	return next
+}
+
+// policiesSkipped records the database policies the directory in force
+// skips, by id and reason; tenant policies count under one label.
+func (m *Metrics) policiesSkipped(skipped map[string]string) {
+	if m == nil {
+		return
+	}
+	want := map[[2]string]float64{}
+	for id, reason := range skipped {
+		want[[2]string{config.PolicyMetricLabel(id), reason}]++
+	}
+	m.gaugeMu.Lock()
+	defer m.gaugeMu.Unlock()
+	m.skipSeries = setSeries(m.policySkipped, m.skipSeries, want)
+}
+
+// policiesDegraded records the database policies compiled with a feature
+// off on this replica.
+func (m *Metrics) policiesDegraded(degraded map[string][]string) {
+	if m == nil {
+		return
+	}
+	want := map[[2]string]float64{}
+	for id := range degraded {
+		want[[2]string{config.PolicyMetricLabel(id), ReasonFeatureNotEnabled}]++
+	}
+	m.gaugeMu.Lock()
+	defer m.gaugeMu.Unlock()
+	m.degradeSeries = setSeries(m.policyDegraded, m.degradeSeries, want)
 }

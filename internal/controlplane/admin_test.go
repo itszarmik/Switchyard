@@ -59,6 +59,9 @@ func newAdminEnvWith(t *testing.T, disabled bool, edit func(*AdminOptions)) *adm
 	e.cfg = testConfig(config.Tenant{ID: "cfg", Policy: "gold", RateLimit: config.RateLimit{RequestsPerMinute: 60, Burst: 10},
 		Keys: []config.APIKey{{ID: "ck", Hash: hc, Tags: []string{"ops"}}}})
 	e.cfg.Tenants = append(e.cfg.Tenants, config.Tenant{ID: "zeta"})
+	// As the app does: writes resolve ids against the configuration in
+	// force (a test may change e.cfg).
+	e.store.SetConfigPolicies(func(id string) bool { return configPolicy(e.cfg, id) != nil })
 	o := AdminOptions{Config: func() *config.Config { return e.cfg }, Now: e.clock.now}
 	if !disabled {
 		e.rep = newReplica(t, e.store, e.store, time.Hour)

@@ -50,6 +50,9 @@ const codeInvalidHeader = "invalid_header"
 
 // routeRequest is what routing needs to know about one request.
 type routeRequest struct {
+	// pol is the request's policy engine (record.pol), or nil for the
+	// one in force.
+	pol *policy.Engine
 	// model is the model field as the client sent it.
 	model  string
 	header http.Header
@@ -104,8 +107,12 @@ type routed struct {
 	// requested model, or the policy's baseline_model for auto.
 	baseline   *catalog.Model
 	assessment quality.Assessment
-	// eff is the effective policy, with the downgrade applied.
+	// eff is the effective policy, with the downgrade applied; pol is the
+	// engine that resolved it, which the rest of the request uses too.
 	eff policy.Effective
+	pol *policy.Engine
+	// preq is the policy request, kept for a dry run's explanation only.
+	preq *policy.Request
 	// downgraded names the budget scope whose soft threshold switched the
 	// profile, or "".
 	downgraded string
@@ -164,8 +171,12 @@ func (g *snapshot) route(ctx context.Context, endpoint string, rr *routeRequest,
 func (g *snapshot) routePolicy(endpoint string, rr *routeRequest, rt *routed) (*routed, policy.Request, *Error) {
 	*rt = routed{}
 	rt.served = &rt.full
+	rt.pol = rr.pol
+	if rt.pol == nil {
+		rt.pol = g.engine()
+	}
 	rt.ov = rr.byok.overlay()
-	if rt.ov != nil && !g.policy.TenantEndpointsAllowed(*rr.caller, rr.keyID) {
+	if rt.ov != nil && !rt.pol.TenantEndpointsAllowed(*rr.caller, rr.keyID) {
 		// tenant_endpoints: deny leaves the tenant's endpoints out of
 		// routing entirely: its own model names capture nothing, as
 		// /v1/models lists none (P17 review B31).
@@ -222,18 +233,27 @@ func (g *snapshot) routePolicy(endpoint string, rr *routeRequest, rt *routed) (*
 		HasTools:       rr.required.Has(schema.CapTools),
 		HasImages:      rr.images > 0 || rr.required.Has(schema.CapVision),
 		EstInputTokens: rt.estIn,
+		// One clock reading for the request: its routing, both
+		// resolutions of a tenant policy and the explain trace see the
+		// same time.hour and time.weekday.
+		Now: g.now(),
 	}
 	if p, ok := strings.CutPrefix(rt.requested, "auto:"); rt.auto && ok {
 		if p == "" {
-			return rt, policy.Request{}, g.emptyProfile(tenant, rr)
+			return rt, policy.Request{}, emptyProfile(rt.pol, tenant, rr)
 		}
 		preq.Profile = p
 	}
-	eff, err := g.policy.Resolve(tenant, rr.keyID, preq)
+	eff, err := rt.pol.Resolve(tenant, rr.keyID, preq)
 	if err != nil {
 		return rt, policy.Request{}, policyError(rr.model, err)
 	}
 	rt.eff = eff
+	if rr.dryRun {
+		// A copy, so that only a dry run pays for keeping it.
+		kept := preq
+		rt.preq = &kept
+	}
 	if rt.auto {
 		if err := policy.CheckAuto(eff); err != nil {
 			return rt, policy.Request{}, policyError(rr.model, err)
@@ -257,7 +277,7 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 	remaining, soft := g.budgetState(ctx, rr.scopes)
 	downgrade := ""
 	if rt.auto && soft != nil {
-		eff, err := g.policy.ResolveDowngraded(tenant, rr.keyID, preq, soft.SoftProfile)
+		eff, err := rt.pol.ResolveDowngraded(tenant, rr.keyID, preq, soft.SoftProfile)
 		if err != nil {
 			return rt, policyError(rr.model, err)
 		}
@@ -286,6 +306,7 @@ func (g *snapshot) routeDecide(ctx context.Context, rr *routeRequest, rt *routed
 		Keep:                 g.keeper(rr.keep, rr.byok),
 		Extra:                rr.extra,
 		Downgrade:            downgrade,
+		Globs:                g.globsFor(rt.pol),
 	}
 	affinityInput(&in, &rt.pc, rr.chat)
 	if rr.byok != nil {
@@ -390,9 +411,9 @@ func catalogOnly(res catalog.Resolution) catalog.Resolution {
 
 // emptyProfile is the answer for "auto:" with no profile name: 400
 // model_not_supported, naming the profiles the caller may select.
-func (g *snapshot) emptyProfile(tenant config.Tenant, rr *routeRequest) *Error {
+func emptyProfile(eng *policy.Engine, tenant config.Tenant, rr *routeRequest) *Error {
 	msg := "the auto: prefix needs a profile name"
-	allowed, err := g.policy.SelectableProfiles(tenant, rr.keyID)
+	allowed, err := eng.SelectableProfiles(tenant, rr.keyID)
 	if err == nil && len(allowed) > 0 {
 		msg += "; allowed profiles: " + strings.Join(allowed, ", ")
 	}

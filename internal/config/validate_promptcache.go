@@ -32,23 +32,7 @@ func (st *loadState) validatePromptCache(c *Config) {
 		provs[c.Providers[i].ID] = &c.Providers[i]
 	}
 	for i := range c.Policies {
-		p := &c.Policies[i]
-		base := indexPath("policies", i)
-		st.checkPromptCachePolicy(base+".prompt_cache", &p.PromptCache)
-		st.checkHourPrices(base+".prompt_cache.ttl", p, &p.PromptCache, c.Models, provs)
-		for j := range p.Rules {
-			r := &p.Rules[j]
-			if r.Set.PromptCache == nil {
-				continue
-			}
-			sp := indexPath(base+".rules", j) + ".set.prompt_cache"
-			if IsQualityRule(&r.Match) {
-				st.errorAt(sp, msgQualityRuleSet)
-				continue
-			}
-			st.checkPromptCachePolicy(sp, r.Set.PromptCache)
-			st.checkHourPrices(sp+".ttl", p, r.Set.PromptCache, c.Models, provs)
-		}
+		st.checkPolicyPromptCache(indexPath("policies", i), &c.Policies[i], c.Models, provs)
 	}
 	pc := &c.PromptCache
 	if d := time.Duration(pc.AffinityTTL); d < minAffinityTTL || d > maxAffinityTTL {
@@ -57,6 +41,25 @@ func (st *loadState) validatePromptCache(c *Config) {
 	st.checkIntRange("prompt_cache.lookback", pc.Lookback, 1, maxAffinityLookback)
 	st.checkDurationRange("prompt_cache.lookup_timeout", pc.LookupTimeout, maxAffinityLookupTimeout)
 	st.checkIntRange("prompt_cache.max_entries", pc.MaxEntries, 1, maxAffinityMaxEntries)
+}
+
+// checkPolicyPromptCache checks the prompt_cache blocks of the policy at
+// base and of its own rules.
+func (st *loadState) checkPolicyPromptCache(base string, p *Policy, models []Model, provs map[string]*Provider) {
+	st.checkPromptCachePolicy(base+".prompt_cache", &p.PromptCache)
+	st.checkHourPrices(base+".prompt_cache.ttl", p, &p.PromptCache, models, provs)
+	for j, r := range p.OwnRules() {
+		if r.Set.PromptCache == nil {
+			continue
+		}
+		sp := indexPath(base+".rules", j) + ".set.prompt_cache"
+		if RuleIsQuality(&r) {
+			st.errorAt(sp, msgQualityRuleSet)
+			continue
+		}
+		st.checkPromptCachePolicy(sp, r.Set.PromptCache)
+		st.checkHourPrices(sp+".ttl", p, r.Set.PromptCache, models, provs)
+	}
 }
 
 // checkPromptCachePolicy validates a prompt_cache block, with its

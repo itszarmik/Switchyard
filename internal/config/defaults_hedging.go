@@ -49,23 +49,3 @@ func (p HedgingPolicy) MinDelayStd() time.Duration {
 	}
 	return p.MinDelay.Std()
 }
-
-// applyHedgingDefaults fills every policy's hedging block and every rule's
-// set.hedging block. A ratio the file sets explicitly, to 0 included, is
-// kept, so that validation can refuse a 0 instead of it silently becoming
-// the default.
-func applyHedgingDefaults(c *Config, explicit func(path string) bool) {
-	at := func(base string) func(string) bool {
-		return func(key string) bool { return explicit != nil && explicit(base+"."+key) }
-	}
-	for i := range c.Policies {
-		p := &c.Policies[i]
-		base := indexPath("policies", i)
-		p.Hedging = hedgingWithDefaults(p.Hedging, at(base+".hedging"))
-		for j := range p.Rules {
-			if s := p.Rules[j].Set.Hedging; s != nil {
-				*s = hedgingWithDefaults(*s, at(indexPath(base+".rules", j)+".set.hedging"))
-			}
-		}
-	}
-}

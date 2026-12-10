@@ -145,16 +145,16 @@ func newEndpointLayer(cfg config.TenantEndpoints, pol *egress.Policy, tracker *h
 // or the snapshot changed, or nil when the tenant has no endpoints (or
 // they are off).
 func (g *snapshot) overlay(tenant string) *tenantOverlay {
-	ov, _ := g.overlayDir(tenant)
+	ov, _ := g.overlayIn(g.directory(), tenant)
 	return ov
 }
 
-// overlayDir is overlay, also returning the directory the overlay's
+// overlayIn is overlay for the directory dir, which the request loaded,
+// also returning the directory the overlay's
 // endpoints come from (the directory in force when there is none), so
 // that a request takes its endpoints and their credentials from one
 // directory load.
-func (g *snapshot) overlayDir(tenant string) (*tenantOverlay, *controlplane.Directory) {
-	dir := g.directory()
+func (g *snapshot) overlayIn(dir *controlplane.Directory, tenant string) (*tenantOverlay, *controlplane.Directory) {
 	l := g.endpoints
 	if l == nil || !l.enabled {
 		return nil, dir

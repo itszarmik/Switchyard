@@ -63,7 +63,7 @@ func (g *snapshot) Completions(ctx context.Context, ex Exchange) {
 	maxTokens, hasMax := req.MaxTokens()
 	rr := routeRequest{
 		model: req.Model(), header: ex.Header(),
-		tenant: rec.tenant, keyID: rec.keyID, tags: rec.tags, caller: rec.caller, scopes: rec.scopes, byok: rec.byok,
+		tenant: rec.tenant, keyID: rec.keyID, tags: rec.tags, caller: rec.caller, scopes: rec.scopes, byok: rec.byok, pol: rec.pol,
 		size: len(body), maxTokens: maxTokens, hasMax: hasMax, outputs: completionOutputs(req),
 		stream: req.Stream(),
 	}

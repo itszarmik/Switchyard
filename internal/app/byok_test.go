@@ -241,6 +241,7 @@ func TestTenantTokenAuthorizationMatrix(t *testing.T) {
 		{method: "POST", path: "/admin/v1/tenants/acme/admin-tokens", own: 403, other: 403},
 		{method: "GET", path: "/admin/v1/usage?tenant=acme", own: 200, other: 404},
 		{method: "POST", path: "/admin/v1/cache/purge", body: `{"tenant":"acme"}`, own: 200, other: 400},
+		{method: "POST", path: "/admin/v1/explain", body: `{"tenant":"acme","key":"ak1","request":{"model":"m1","messages":[{"role":"user","content":"hi"}]}}`, own: 200, other: 400},
 		{method: "GET", path: "/admin/v1/tenants/acme", own: 200, other: 404},
 		{method: "GET", path: "/admin/v1/tenants/acme/keys", own: 200, other: 404},
 		{method: "POST", path: "/admin/v1/tenants/acme/keys", body: `{"id":"tk1"}`, own: 201, other: 404},

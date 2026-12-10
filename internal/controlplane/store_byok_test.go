@@ -43,6 +43,7 @@ func sealedCredential(t *testing.T, kms secrets.KMS, id, tenant, provider, key s
 // tokens on a fresh, empty store: MemoryStore (TestMemoryStoreBYOKContract)
 // and PostgresStore (its integration test).
 func byokStoreContract(t *testing.T, s Store) {
+	s.SetConfigPolicies(testConfigPolicy)
 	ctx := context.Background()
 	must := func(err error) {
 		t.Helper()

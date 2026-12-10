@@ -504,9 +504,25 @@ func buildApp(snap *config.Snapshot, logWriter *telemetry.AsyncWriter, open stor
 	srv.HandleAdmin("GET /admin/v1/providers", gw.ProvidersHandler())
 	srv.HandleAdminTenant("GET /admin/v1/usage", usageapi.AdminHandler(led, usageOpts))
 	srv.HandleAdminTenant("POST /admin/v1/cache/purge", gw.CachePurgeHandler())
+	// The operator's explain on the live gateway, with the directory and
+	// policies in force (review round 2, C1); a tenant token explains its
+	// own tenant's keys, with the tenant's view of the rule trace.
+	srv.HandleAdminTenant("POST /admin/v1/explain", gw.AdminExplainHandler())
+	// What a database policy may turn on: the features wired at startup
+	// (DESIGN §17.2). With storage.mode redis, the exact cache shares
+	// entries only when some policy cached at startup; otherwise they would
+	// silently stay in process.
+	features := controlplane.Features{
+		ExactCache:          cfg.Storage.Mode != "redis" || cachingEnabled(cfg, false),
+		SemanticCache:       semanticEnabled(cfg),
+		Shadow:              a.shadow != nil,
+		PromptCacheAffinity: true,
+	}
+	dir.setFeatures(features)
 	dir.adminRoutes(srv, st.cp, controlplane.AdminOptions{
 		KMS: kms, Verify: gw.VerifyCredential, CredentialHealth: gw.CredentialStatus, Forget: creds.Forget,
 		Egress: gw.Egress(), VerifyEndpoint: gw.VerifyEndpoint,
+		Features: func() controlplane.Features { return features },
 	})
 	total, lastSuccess, err := newReloadMetrics(registry)
 	if err != nil {

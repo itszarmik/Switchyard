@@ -65,6 +65,9 @@ func benchInput() Input {
 func BenchmarkDecide(b *testing.B) {
 	r := New(benchCatalog(b), newTracker(), config.Routing{})
 	in := benchInput()
+	// As the gateway decides: with the policies' glob index (review
+	// round 3).
+	in.Globs = r.indexGlobs(listGlobs(in.Policy.Deny, in.Policy.Prefer), nil)
 	if dec, err := r.Decide(in); err != nil || len(dec.Plan) == 0 || len(dec.Explanation.Candidates) != 200 {
 		b.Fatalf("Decide: plan %d, candidates %d, err %v", len(dec.Plan), len(dec.Explanation.Candidates), err)
 	}

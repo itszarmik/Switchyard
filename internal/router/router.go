@@ -240,6 +240,10 @@ type ExtraCapabilities struct {
 
 // Input is one request to route.
 type Input struct {
+	// Globs, when it indexes this Router's deployments, holds the matches
+	// of the policy's globs (NewGlobIndex); a glob it lacks, or every glob
+	// without it, is matched directly.
+	Globs *GlobIndex
 	// Requested is the client's model field after alias resolution, such
 	// as "auto:cheap", "gpt-6-luna" or "m@p". It names the request in
 	// errors.
@@ -477,15 +481,18 @@ func (r *Router) Decide(in Input) (Decision, error) {
 	// policy allow and deny, required tags. 3. Estimates, for every
 	// candidate, so that the explanation shows them for excluded ones too.
 	survivors := make([]*catalog.Deployment, 0, len(cands))
+	lb := r.listsFor(in.Globs, pol)
+	defer lb.put()
 	for k := range cands {
 		c := &cands[k]
 		x := r.dep(c.dep)
-		c.tier = tier(pol.Prefer, x.d.ID)
+		m := depMatch{lb: lb, i: c.dep, id: x.d.ID}
+		c.tier = tier(pol.Prefer, &m)
 		if in.Keep != nil {
 			c.reason = in.Keep(x.d)
 		}
 		if c.reason == "" {
-			c.reason = r.policyReason(x, pol)
+			c.reason = policyReasonOf(x, pol, &m)
 		}
 		if c.reason == "" {
 			survivors = append(survivors, x.d)
@@ -598,6 +605,8 @@ func (r *Router) Decide(in Input) (Decision, error) {
 		Policy:             pol.PolicyID,
 		MatchedRule:        pol.MatchedRule,
 		MatchedQualityRule: pol.MatchedQualityRule,
+		TenantRule:         pol.TenantRule,
+		TenantQualityRule:  pol.TenantQualityRule,
 		Profile:            pol.Profile,
 		Mode:               mode,
 		Downgrade:          in.Downgrade,
@@ -821,13 +830,14 @@ func prior(m *catalog.Model, category string) (q float64, ok bool) {
 	return noPrior, false
 }
 
-// policyReason applies the model-type, deny, allow and require_tags
-// filters, returning the first reason x is excluded, or "".
-func (r *Router) policyReason(x *dep, pol *policy.Effective) string {
+// policyReasonOf applies the model-type, deny, allow and require_tags
+// filters to x, matching globs with m, returning the first reason x is
+// excluded, or "".
+func policyReasonOf(x *dep, pol *policy.Effective, m *depMatch) string {
 	if !x.chat {
 		return "not a chat model"
 	}
-	return PolicyReason(pol, x.d)
+	return policyReason(pol, x.d, m)
 }
 
 // PolicyReason applies the policy's deny, allow and require_tags filters
@@ -835,17 +845,28 @@ func (r *Router) policyReason(x *dep, pol *policy.Effective) string {
 // lets it serve. The gateway applies it to embedding deployments, which
 // are never routed across models.
 func PolicyReason(pol *policy.Effective, d *catalog.Deployment) string {
-	id := d.ID
+	return policyReason(pol, d, &depMatch{id: d.ID})
+}
+
+// policyReason is PolicyReason with globs matched by m.
+func policyReason(pol *policy.Effective, d *catalog.Deployment, m *depMatch) string {
 	if pol.NoTenantEndpoints && d.TenantOwned() {
 		return ReasonTenantEndpointsDenied
 	}
-	for _, g := range pol.Deny {
-		if match(g, id) {
+	bits := &noBits
+	if m.lb != nil {
+		bits = m.lb
+	}
+	for k, g := range pol.Deny {
+		if m.match(pol.Deny, bits.deny, k) {
 			return "denied by policy (deny " + strconv.Quote(g) + ")"
 		}
 	}
-	if len(pol.Allow) > 0 && !slices.ContainsFunc(pol.Allow, func(g string) bool { return match(g, id) }) {
+	if len(pol.Allow) > 0 && !anyMatch(pol.Allow, bits.allow, m) {
 		return "not allowed by policy"
+	}
+	if len(pol.TenantAllow) > 0 && !anyMatch(pol.TenantAllow, bits.tenantAllow, m) {
+		return "not allowed by the tenant's policy"
 	}
 	var missing []string
 	for _, t := range pol.RequireTags {
@@ -876,12 +897,27 @@ func match(glob, id string) bool {
 	return err == nil && ok
 }
 
-// tier returns the index of the first prefer glob matching id, or
-// len(prefer).
-func tier(prefer []string, id string) int {
-	for i, g := range prefer {
-		if match(g, id) {
-			return i
+// anyMatch reports whether a glob of list, whose resolved bits are bits,
+// matches m's deployment.
+func anyMatch(list []string, bits [][]uint64, m *depMatch) bool {
+	for k := range list {
+		if m.match(list, bits, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// tier returns the index of the first prefer glob matching m's
+// deployment, or len(prefer).
+func tier(prefer []string, m *depMatch) int {
+	var bits [][]uint64
+	if m.lb != nil {
+		bits = m.lb.prefer
+	}
+	for k := range prefer {
+		if m.match(prefer, bits, k) {
+			return k
 		}
 	}
 	return len(prefer)

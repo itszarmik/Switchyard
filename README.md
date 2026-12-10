@@ -875,9 +875,39 @@ A governance rule's `set` may override `profile`, `min_quality`, `prefer`, `allo
 
 A value that would loosen the policy (a higher cap, a lower bar, a longer target, or a profile the policy doesn't allow) is ignored, and the response says so in `X-Switchyard-Policy-Warning`. So is a `X-Switchyard-Min-Quality` above every selectable profile's `min_quality`, which would otherwise reach a stronger tier than `allowed_profiles` permits. A malformed value, or a header given twice, is answered `400 invalid_header`; the message names the header but never echoes its value. Costs are compared exactly, to the nano-USD a cap may be written in (at most 9 decimal places).
 
+**Rule expressions.** A rule may add `when:`, an expression ANDed with its `match` for conditions the fixed fields cannot express (DESIGN §13.2):
+
+```yaml
+    rules:
+      - name: batch-team-at-night
+        when: 'header("x-team") == "batch" && (time.hour >= 22 || time.hour < 6) && !has_tools'
+        set:  { profile: cheap }
+      - name: big-eu-prompts
+        when: '"eu" in key.tags && est_input_tokens > 50000'   # reads content: a quality rule
+        set:  { min_quality: 0.9 }
+```
+
+Attributes: `model`, `profile`, `task`, `difficulty`, `key.id`, `key.tags` (only with `in`), `tags.<key>`, `header("Name")` (its first value; `match.header` matches any value, and `Host` is not a header here), `stream`, `has_tools`, `has_images`, `est_input_tokens`, and `time.hour` / `time.weekday` (UTC, Sunday 0). Operators: `== != < <= > >= in && || !`, with `glob(s, "pattern")` and `has(tags.k)` / `has(header("Name"))`. Expressions are type-checked when the configuration loads or a policy is stored, with positioned errors (`rules[0].when: 1:7: == needs operands of the same type, got string and number`), are at most 1,024 bytes, 32 levels deep and 128 nodes, and evaluate without allocating. One that reads `task`, `difficulty` or `est_input_tokens` makes its rule a quality rule.
+
+**Inheritance.** `extends: <policy id>` makes a policy inherit every field it does not set from its parent; the `cache`, `prompt_cache` and `hedging` blocks merge field by field, and the parent's rules follow the child's own. Chains are acyclic and at most 4 `extends` deep (DESIGN §13.3).
+
+```yaml
+policies:
+  - id: base
+    baseline_model: claude-sonnet-5-5
+    deny: ["*@experimental"]
+    cache: { exact: { enabled: true, ttl: 1h } }
+  - id: eu
+    extends: base
+    require_tags: [region_eu]
+    cache: { exact: { scope: key } }    # keeps base's enabled and ttl
+```
+
+**Policies in the database.** With `control_plane.policies.enabled`, operators create policies through the admin API (`/admin/v1/policies`), and tenants author their own (`/admin/v1/tenants/{id}/policies`, with their admin tokens) and assign them to their keys; replicas pick a change up within the sync, usually a few milliseconds (DESIGN §13.5, [admin-api.md](docs/admin-api.md#policies)). A tenant's policy can only **tighten** the one the operator assigned to the tenant: for every request both are resolved, and allow lists must both hold, denies and required tags add up, caps and quality bars take the stricter value, caches and hedging can only be turned down, and `routing_mode`, `baseline_model`, shadow sampling and `tenant_endpoints` stay the operator's (DESIGN §13.4). A tenant's quality bar never goes above what its base lets it select, and what it writes is bounded (256-byte patterns, lists of 64 entries, a budget per chain); its globs never match a value over 4 KiB, which an end user can pad a header to, so tenant rules should tighten unless a header matches, never only when it does. Editing a policy, any of its ancestors, or a profile it can select changes its content hash, which keys cached auto-routed answers, so no answer routed under the old rules is served. Route explain shows the chain, the hash and a trace of every rule: matched, applied, or the first condition that failed (for an API key, only for its own tenant's rules; the operator's show `condition not met`). The operator explains a request as any key on the live gateway with `POST /admin/v1/explain`, which shows every condition. Creating a policy whose id tenants or keys still name (one a reload removed from the configuration) needs `?adopt=true`.
+
 **Budget soft profile.** A budget with `soft_at` and `soft_profile` switches `auto` requests to `soft_profile` once its soft threshold has been crossed in the current window, whatever profile the request or a rule selects; rule `min_quality` and header tightening still apply on top of it, with `X-Switchyard-Min-Quality` raising the bar no higher than the soft profile's own, and the explanation says so. `soft_profile` requires `soft_at` and must name a profile.
 
-**Validation.** `config validate` checks profile names and ranges (`min_quality` in [0, 1], `objective` `cost` or `latency`, `max_ttft_ms` ≥ 0), that `default_profile`, every policy and rule profile, every `allowed_profiles` entry, alias targets `auto:<profile>` and budget `soft_profile`s exist, that policy ids are unique and every tenant and key `policy` exists, that globs are valid, that `baseline_model` is a chat model id (not an alias or `model@provider`), that `max_cost_per_request_usd` is greater than 0, that rule names are unique within their policy, that quality rules set only `min_quality` and `prefer`, that `task` is a known category and difficulty bounds lie in [0, 1] with `difficulty_gte` < `difficulty_lt`, that header names are valid, and that assessor weights name known signals with values in [-1, 1].
+**Validation.** `config validate` checks profile names and ranges (`min_quality` in [0, 1], `objective` `cost` or `latency`, `max_ttft_ms` ≥ 0), that `default_profile`, every policy and rule profile, every `allowed_profiles` entry, alias targets `auto:<profile>` and budget `soft_profile`s exist, that policy ids are unique and every tenant and key `policy` exists, that globs are valid, that `baseline_model` is a chat model id (not an alias or `model@provider`), that `max_cost_per_request_usd` is greater than 0, that rule names are unique within their policy, that quality rules set only `min_quality` and `prefer`, that `when` expressions compile and type-check, that `extends` chains resolve without cycles and at most 4 deep, that `task` is a known category and difficulty bounds lie in [0, 1] with `difficulty_gte` < `difficulty_lt`, that header names are valid, and that assessor weights name known signals with values in [-1, 1].
 
 ## Quality scoring
 

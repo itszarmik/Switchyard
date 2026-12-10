@@ -136,6 +136,10 @@ type AdminOptions struct {
 	// the egress policy, with apiKey ("" for none), for ?verify=true on
 	// an endpoint or on its credential.
 	VerifyEndpoint func(ctx context.Context, ep *Endpoint, apiKey string) error
+	// Features, when set, reports which features a database policy may
+	// use are running on this gateway; a policy write that turns on one
+	// that is not gets 400 feature_not_enabled. Nil allows them all.
+	Features func() Features
 }
 
 // Admin serves the control plane's admin API.
@@ -194,6 +198,16 @@ func (a *Admin) Routes() []Route {
 		{"GET /admin/v1/tenants/{id}/admin-tokens", h(a.listAdminTokens), tenant},
 		{"POST /admin/v1/tenants/{id}/admin-tokens", h(a.createAdminToken), false},
 		{"DELETE /admin/v1/tenants/{id}/admin-tokens/{tok}", h(a.revokeAdminToken), tenant},
+		{"GET /admin/v1/policies", h(a.listOperatorPolicies), false},
+		{"POST /admin/v1/policies", h(a.createOperatorPolicy), false},
+		{"GET /admin/v1/policies/{policy}", h(a.getOperatorPolicy), false},
+		{"PUT /admin/v1/policies/{policy}", h(a.replaceOperatorPolicy), false},
+		{"DELETE /admin/v1/policies/{policy}", h(a.deleteOperatorPolicy), false},
+		{"GET /admin/v1/tenants/{id}/policies", h(a.listTenantPolicies), tenant},
+		{"POST /admin/v1/tenants/{id}/policies", h(a.createTenantPolicy), tenant},
+		{"GET /admin/v1/tenants/{id}/policies/{policy}", h(a.getTenantPolicy), tenant},
+		{"PUT /admin/v1/tenants/{id}/policies/{policy}", h(a.replaceTenantPolicy), tenant},
+		{"DELETE /admin/v1/tenants/{id}/policies/{policy}", h(a.deleteTenantPolicy), tenant},
 	}
 }
 
@@ -417,6 +431,11 @@ func storeError(r *http.Request, err error, what string) adminError {
 		return adminError{status: http.StatusConflict, code: codeDeleted, message: "The " + what + " is deleted or revoked; it can only be read."}
 	case errors.As(err, &fe):
 		return adminError{status: http.StatusBadRequest, code: codeInvalidValue, param: fe.path, message: fe.Error()}
+	case errors.Is(err, ErrUnknownPolicy):
+		// A database policy deleted, or never in scope, as the write
+		// checked it.
+		return adminError{status: http.StatusBadRequest, code: codeInvalidValue, param: "policy",
+			message: "policy names a policy that does not exist or that this " + what + " may not use."}
 	}
 	reqctx.Logger(r.Context()).WarnContext(r.Context(), "control plane: store call failed", "error", err)
 	return adminError{status: http.StatusServiceUnavailable, errType: apierror.TypeServer, code: codeUnavailable,
@@ -739,12 +758,33 @@ type tenantBody struct {
 	BYOK      string         `json:"byok"`
 }
 
-// checkTenant applies the defaults to t and validates it against cfg;
-// burstSet says whether the rate limit's burst was given.
-func checkTenant(cfg *config.Config, t *Tenant, burstSet bool) *adminError {
+// keepRowPolicy returns extra, and, when patch leaves `policy` alone, also
+// the row's own policy (as the write reads it): it was checked when it was
+// set, the store refuses a reference that dangles, and the directory
+// fails closed if one ever does, so a patch of other fields never fails on
+// it (review round 2, B10).
+func keepRowPolicy(extra func(string) *config.Policy, patch map[string]json.RawMessage, rowPolicy string) func(string) *config.Policy {
+	if _, ok := patch["policy"]; ok || rowPolicy == "" {
+		return extra
+	}
+	return func(id string) *config.Policy {
+		if id == rowPolicy {
+			return &config.Policy{ID: id, BaselineModel: "-"}
+		}
+		if extra != nil {
+			return extra(id)
+		}
+		return nil
+	}
+}
+
+// checkTenant applies the defaults to t and validates it against cfg,
+// with the database policies extra returns (Admin.policyRefs) as valid
+// policies too; burstSet says whether the rate limit's burst was given.
+func checkTenant(cfg *config.Config, t *Tenant, burstSet bool, extra func(string) *config.Policy) *adminError {
 	ct := t.Config()
 	config.ApplyTenantDefaults(&ct, func(path string) bool { return burstSet && path == "rate_limit.burst" })
-	if e := problems(config.CheckTenant(cfg, &ct), ""); e != nil {
+	if e := problems(config.CheckTenantWith(cfg, &ct, extra), ""); e != nil {
 		return e
 	}
 	t.RateLimit, t.Budgets = ct.RateLimit, ct.Budgets
@@ -849,7 +889,14 @@ func (a *Admin) createTenant(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, auditTenantCreate, storeError(r, err, "tenant"))
 		return
 	}
-	if e := checkTenant(cfg, &t, burstSet); e != nil {
+	ctx, cancel := storeCtx(r)
+	defer cancel()
+	extra, err := a.policyRefs(ctx, "", t.Policy)
+	if err != nil {
+		fail(w, r, auditTenantCreate, storeError(r, err, "tenant"))
+		return
+	}
+	if e := checkTenant(cfg, &t, burstSet, extra); e != nil {
 		fail(w, r, auditTenantCreate, *e)
 		return
 	}
@@ -859,8 +906,6 @@ func (a *Admin) createTenant(w http.ResponseWriter, r *http.Request) {
 			message: "The id is used by a tenant of the configuration file."}, attrs...)
 		return
 	}
-	ctx, cancel := storeCtx(r)
-	defer cancel()
 	t, err = a.o.Store.CreateTenant(ctx, t)
 	if err != nil {
 		fail(w, r, auditTenantCreate, storeError(r, err, "tenant"), attrs...)
@@ -902,6 +947,17 @@ func (a *Admin) updateTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := storeCtx(r)
 	defer cancel()
+	// The database policy the patch names, read before the write (which
+	// checks it again within itself).
+	var named string
+	if v, ok := patch["policy"]; ok && !isNull(v) {
+		_ = json.Unmarshal(v, &named)
+	}
+	extra, err := a.policyRefs(ctx, "", named)
+	if err != nil {
+		fail(w, r, auditTenantUpdate, storeError(r, err, "tenant"), attrs...)
+		return
+	}
 	t, err := a.o.Store.UpdateTenant(ctx, id, ifv, func(t *Tenant) error {
 		burstSet := true // a stored rate limit keeps its burst
 		if v, ok := patch["policy"]; ok {
@@ -943,7 +999,7 @@ func (a *Admin) updateTenant(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if e := checkTenant(cfg, t, burstSet); e != nil {
+		if e := checkTenant(cfg, t, burstSet, keepRowPolicy(extra, patch, t.Policy)); e != nil {
 			return e
 		}
 		return nil
@@ -1023,14 +1079,14 @@ type rotateBody struct {
 
 // checkKey applies the defaults to k and validates it, as a key of its
 // tenant, against cfg. Only the key's own problems are reported.
-func checkKey(cfg *config.Config, tenant *Tenant, k *Key, burstSet bool) *adminError {
+func checkKey(cfg *config.Config, tenant *Tenant, k *Key, burstSet bool, extra func(string) *config.Policy) *adminError {
 	ct := tenant.Config()
 	ct.Keys = []config.APIKey{k.Config()}
 	config.ApplyTenantDefaults(&ct, func(path string) bool {
 		return path == "rate_limit.burst" || burstSet && path == "keys[0].rate_limit.burst"
 	})
 	var own []config.Problem
-	for _, p := range config.CheckTenant(cfg, &ct) {
+	for _, p := range config.CheckTenantWith(cfg, &ct, extra) {
 		if strings.HasPrefix(p.Path, "keys[0]") {
 			own = append(own, p)
 		}
@@ -1167,7 +1223,11 @@ func (a *Admin) createKey(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, auditKeyCreate, *e, attrs...)
 		return
 	}
-	if e := tenantKeyFields(r, body.Tags != nil, body.Policy != "", body.RateLimit != nil); e != nil {
+	e := tenantKeyFields(r, body.Tags != nil, false, body.RateLimit != nil)
+	if e == nil {
+		e = tenantKeyPolicy(r, tenantID, "", body.Policy)
+	}
+	if e != nil {
 		fail(w, r, auditKeyCreate, *e, attrs...)
 		return
 	}
@@ -1214,7 +1274,12 @@ func (a *Admin) createKey(w http.ResponseWriter, r *http.Request) {
 		}
 		k.ExpiresAt = body.ExpiresAt.UTC()
 	}
-	if e := checkKey(cfg, &tenant, &k, burstSet); e != nil {
+	extra, err := a.policyRefs(ctx, tenant.ID, k.Policy)
+	if err != nil {
+		fail(w, r, auditKeyCreate, storeError(r, err, "key"), attrs...)
+		return
+	}
+	if e := checkKey(cfg, &tenant, &k, burstSet, extra); e != nil {
 		fail(w, r, auditKeyCreate, *e, attrs...)
 		return
 	}
@@ -1313,15 +1378,25 @@ func (a *Admin) updateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, hasTags := patch["tags"]
-	_, hasPolicy := patch["policy"]
 	_, hasRate := patch["rate_limit"]
-	if e := tenantKeyFields(r, hasTags, hasPolicy, hasRate); e != nil {
+	if e := tenantKeyFields(r, hasTags, false, hasRate); e != nil {
 		fail(w, r, auditKeyUpdate, *e, attrs...)
 		return
 	}
 	tenant, err := a.o.Store.GetTenant(ctx, cur.TenantID)
 	if err != nil {
 		fail(w, r, auditKeyUpdate, storeError(r, err, "tenant"), attrs...)
+		return
+	}
+	// The database policy the patch names, read before the write (which
+	// checks it again within itself).
+	var named string
+	if v, ok := patch["policy"]; ok && !isNull(v) {
+		_ = json.Unmarshal(v, &named)
+	}
+	extra, err := a.policyRefs(ctx, cur.TenantID, named)
+	if err != nil {
+		fail(w, r, auditKeyUpdate, storeError(r, err, "key"), attrs...)
 		return
 	}
 	k, err := a.o.Store.UpdateKey(ctx, id, ifv, func(k *Key) error {
@@ -1334,11 +1409,17 @@ func (a *Admin) updateKey(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if v, ok := patch["policy"]; ok {
+			prev := k.Policy
 			k.Policy = ""
 			if !isNull(v) {
 				if e := field("policy", v, &k.Policy); e != nil {
 					return e
 				}
+			}
+			// Checked on the row the write reads: a policy the operator
+			// assigned meanwhile stays the operator's.
+			if e := tenantKeyPolicy(r, k.TenantID, prev, k.Policy); e != nil {
+				return e
 			}
 		}
 		burstSet := true
@@ -1367,7 +1448,7 @@ func (a *Admin) updateKey(w http.ResponseWriter, r *http.Request) {
 				k.ExpiresAt = t.UTC()
 			}
 		}
-		if e := checkKey(cfg, &tenant, k, burstSet); e != nil {
+		if e := checkKey(cfg, &tenant, k, burstSet, keepRowPolicy(extra, patch, k.Policy)); e != nil {
 			return e
 		}
 		return nil

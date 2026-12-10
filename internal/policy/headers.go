@@ -43,11 +43,23 @@ type headerValues struct {
 	maxTTFT time.Duration
 }
 
+// policyHeaders are the request headers parseHeaders reads.
+var policyHeaders = [...]string{HeaderProfile, HeaderMaxCostUSD, HeaderMinQuality, HeaderMaxTTFTMs}
+
 // parseHeaders parses the policy headers in h. A malformed value, or a
-// header given more than once, is an *InvalidHeaderError.
+// header given more than once, is an *InvalidHeaderError. It makes one
+// pass over h, however many headers a request sends.
 func parseHeaders(h map[string][]string) (headerValues, error) {
 	var hv headerValues
-	if v, ok, err := singleHeader(h, HeaderProfile); err != nil {
+	var keys [len(policyHeaders)][]string
+	for k := range h {
+		for i, name := range policyHeaders {
+			if headerNameEqual(k, name) {
+				keys[i] = append(keys[i], k)
+			}
+		}
+	}
+	if v, ok, err := singleHeader(h, keys[0], HeaderProfile); err != nil {
 		return hv, err
 	} else if ok {
 		if !validProfileName(v) {
@@ -55,7 +67,7 @@ func parseHeaders(h map[string][]string) (headerValues, error) {
 		}
 		hv.profile, hv.hasProfile = v, true
 	}
-	if v, ok, err := singleHeader(h, HeaderMaxCostUSD); err != nil {
+	if v, ok, err := singleHeader(h, keys[1], HeaderMaxCostUSD); err != nil {
 		return hv, err
 	} else if ok {
 		p, perr := config.ParsePrice(v)
@@ -64,7 +76,7 @@ func parseHeaders(h map[string][]string) (headerValues, error) {
 		}
 		hv.maxCostNano = priceNano(p)
 	}
-	if v, ok, err := singleHeader(h, HeaderMinQuality); err != nil {
+	if v, ok, err := singleHeader(h, keys[2], HeaderMinQuality); err != nil {
 		return hv, err
 	} else if ok {
 		q, qerr := strconv.ParseFloat(v, 64)
@@ -73,7 +85,7 @@ func parseHeaders(h map[string][]string) (headerValues, error) {
 		}
 		hv.minQuality, hv.hasMinQuality = q, true
 	}
-	if v, ok, err := singleHeader(h, HeaderMaxTTFTMs); err != nil {
+	if v, ok, err := singleHeader(h, keys[3], HeaderMaxTTFTMs); err != nil {
 		return hv, err
 	} else if ok {
 		ms, merr := strconv.ParseInt(v, 10, 64)
@@ -86,10 +98,10 @@ func parseHeaders(h map[string][]string) (headerValues, error) {
 }
 
 // singleHeader returns the value of the header name in h, trimmed of
-// surrounding spaces, matching the name case-insensitively. A header that
-// is present must have exactly one non-empty value.
-func singleHeader(h map[string][]string, name string) (string, bool, error) {
-	values := headerValuesOf(h, name)
+// surrounding spaces; keys are h's keys equal to name case-insensitively.
+// A header that is present must have exactly one non-empty value.
+func singleHeader(h map[string][]string, keys []string, name string) (string, bool, error) {
+	values := valuesOfKeys(h, keys)
 	switch {
 	case values == nil:
 		return "", false, nil
@@ -103,19 +115,16 @@ func singleHeader(h map[string][]string, name string) (string, bool, error) {
 	return v, true, nil
 }
 
-// headerValuesOf returns every value of the header name in h, matching the
-// name case-insensitively. Keys that differ only in case are read in sorted
-// order, so the result is deterministic. It returns nil when the header is
-// absent, and an empty non-nil slice when it is present without values.
-func headerValuesOf(h map[string][]string, name string) []string {
-	var keys []string
-	for k := range h {
-		if strings.EqualFold(k, name) {
-			keys = append(keys, k)
-		}
-	}
+// valuesOfKeys returns every value of keys in h. Keys that differ only in
+// case are read in sorted order, so the result is deterministic. It
+// returns nil when there are no keys (the header is absent), and an empty
+// non-nil slice when the header is present without values.
+func valuesOfKeys(h map[string][]string, keys []string) []string {
 	if len(keys) == 0 {
 		return nil
+	}
+	if len(keys) == 1 {
+		return append([]string{}, h[keys[0]]...)
 	}
 	slices.Sort(keys)
 	out := []string{}
@@ -123,6 +132,22 @@ func headerValuesOf(h map[string][]string, name string) []string {
 		out = append(out, h[k]...)
 	}
 	return out
+}
+
+// headerNameEqual is strings.EqualFold(k, name), rejecting most keys on
+// their first byte: a request may send thousands of headers, and each
+// policy header (and each operator header condition on a hand-built map)
+// is looked for among all of them. Only 'k' and 's' among the ASCII
+// letters fold to a non-ASCII rune (U+212A, U+017F), so for a name
+// starting with any other letter a key whose first byte is not that
+// letter in either case cannot be equal.
+func headerNameEqual(k, name string) bool {
+	if k != "" && name != "" {
+		if c := name[0] | 0x20; c >= 'a' && c <= 'z' && c != 'k' && c != 's' && k[0]|0x20 != c {
+			return false
+		}
+	}
+	return strings.EqualFold(k, name)
 }
 
 // validProfileName reports whether s may name a profile: the config ID

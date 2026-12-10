@@ -163,27 +163,33 @@ func applyDefaults(c *Config, explicit func(path string) bool) {
 	applyEvaluationDefaults(&c.Evaluation)
 	applyCacheDefaults(c)
 	applyPromptCacheDefaults(c)
-	applyHedgingDefaults(c, explicit)
 	applyRateLimitDefaults(c, explicit)
 	applyTracingDefaults(&c.Telemetry.Tracing, explicit)
 	setDefault(&c.ControlPlane.PollInterval, Duration(DefaultControlPlanePollInterval))
 	applyCredentialDefaults(c)
 	applyEndpointDefaults(c)
+	applyPolicyLimitDefaults(&c.ControlPlane.Policies)
 }
 
-// applyPolicyDefaults fills substitution, routing_mode and on_unmet on every
-// policy. max_quality_drop may be 0, so its default applies only when the
-// file does not set it. Rule overrides are left alone: their zero values
-// mean "keep the policy's value".
+// applyPolicyDefaults fills the defaults of every policy that extends
+// nothing (applyOnePolicyDefaults): substitution, routing_mode, on_unmet,
+// tenant_endpoints and the cache, prompt_cache and hedging blocks, its
+// rules' blocks included. max_quality_drop may be 0, so its default
+// applies only when the file does not set it. A policy that extends
+// another gets only its rules' blocks' defaults: its other fields come
+// from its parent when it is flattened (flattenPolicies). Rule overrides
+// are otherwise left alone: their zero values mean "keep the policy's
+// value".
 func applyPolicyDefaults(ps []Policy, explicit func(path string) bool) {
 	for i := range ps {
 		p := &ps[i]
-		setDefault(&p.Substitution.Mode, defaultSubstitutionMode)
-		if explicit == nil || !explicit(indexPath("policies", i)+".substitution.max_quality_drop") {
-			setDefault(&p.Substitution.MaxQualityDrop, DefaultMaxQualityDrop)
+		base := indexPath("policies", i) + "."
+		rel := func(path string) bool { return explicit != nil && explicit(base+path) }
+		if p.Extends != "" {
+			applyRuleBlockDefaults(p, rel)
+			continue
 		}
-		setDefault(&p.RoutingMode, defaultRoutingMode)
-		setDefault(&p.OnUnmet, defaultOnUnmet)
+		applyOnePolicyDefaults(p, rel)
 	}
 }
 

@@ -75,9 +75,6 @@ func applyEndpointDefaults(c *Config) {
 	if len(e.Egress.AllowedPorts) == 0 {
 		e.Egress.AllowedPorts = []int{egress.DefaultPort}
 	}
-	for i := range c.Policies {
-		setDefault(&c.Policies[i].TenantEndpoints, TenantEndpointsAllow)
-	}
 }
 
 // EgressConfig returns the egress policy's settings as package egress

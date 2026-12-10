@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -38,12 +39,15 @@ const (
 var errNoChange = errors.New("controlplane: no change")
 
 // PostgresStore is the Store in Postgres: the cp_* tables of migrations
-// 0005, 0007 and 0008, in the first schema of the connection's search_path.
+// 0005, 0007, 0008 and 0009, in the first schema of the connection's search_path.
 // It also implements Listener, with a connection of its own. It is safe
 // for concurrent use.
 type PostgresStore struct {
 	pool    *pgxpool.Pool
 	connCfg *pgx.ConnConfig
+	// isConfig is SetConfigPolicies'.
+	cfgMu    sync.RWMutex
+	isConfig configPolicies
 }
 
 var (
@@ -85,7 +89,7 @@ func dbErr(op string, err error) error {
 		switch pgErr.ConstraintName {
 		case "cp_keys_hash_key":
 			return ErrDuplicateHash
-		case "cp_keys_pkey", "cp_tenants_pkey", "cp_credentials_pkey", "cp_admin_tokens_pkey", "cp_endpoints_pkey":
+		case "cp_keys_pkey", "cp_tenants_pkey", "cp_credentials_pkey", "cp_admin_tokens_pkey", "cp_endpoints_pkey", "cp_policies_pkey":
 			return ErrDuplicateID
 		case "cp_admin_tokens_hash_key":
 			return ErrDuplicateHash
@@ -216,7 +220,8 @@ func (s *PostgresStore) Changes(ctx context.Context, since int64) (Changes, erro
 		var rowsMax int64
 		if err := tx.QueryRow(ctx, `SELECT greatest(coalesce((SELECT max(version) FROM cp_tenants), 0),
 	coalesce((SELECT max(version) FROM cp_keys), 0), coalesce((SELECT max(version) FROM cp_credentials), 0),
-	coalesce((SELECT max(version) FROM cp_admin_tokens), 0), coalesce((SELECT max(version) FROM cp_endpoints), 0)),
+	coalesce((SELECT max(version) FROM cp_admin_tokens), 0), coalesce((SELECT max(version) FROM cp_endpoints), 0),
+	coalesce((SELECT max(version) FROM cp_policies), 0)),
 	(SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM cp_version)`).
 			Scan(&rowsMax, &c.Head); err != nil {
 			return dbErr("read the version", err)
@@ -269,6 +274,13 @@ func (s *PostgresStore) Changes(ctx context.Context, since int64) (Changes, erro
 		if c.Endpoints, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Endpoint, error) { return scanEndpoint(r) }); err != nil {
 			return dbErr("read endpoints", err)
 		}
+		rows, err = tx.Query(ctx, "SELECT "+policyColumns+" FROM cp_policies WHERE "+credWhere, args...)
+		if err != nil {
+			return dbErr("read policies", err)
+		}
+		if c.Policies, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Policy, error) { return scanPolicy(r) }); err != nil {
+			return dbErr("read policies", err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -288,6 +300,9 @@ func (s *PostgresStore) Changes(ctx context.Context, since int64) (Changes, erro
 	}
 	for _, e := range c.Endpoints {
 		c.Version = max(c.Version, e.Version)
+	}
+	for _, p := range c.Policies {
+		c.Version = max(c.Version, p.Version)
 	}
 	return c, nil
 }
@@ -329,6 +344,9 @@ func (s *PostgresStore) GetTenant(ctx context.Context, id string) (Tenant, error
 func (s *PostgresStore) CreateTenant(ctx context.Context, t Tenant) (Tenant, error) {
 	var out Tenant
 	err := s.write(ctx, "create the tenant", func(tx pgx.Tx, v int64) error {
+		if err := policyRefCheck(t.Policy, "", lookupPolicyTx(ctx, tx), s.configPolicies()); err != nil {
+			return err
+		}
 		rate, err := encodeRateLimit(&t.RateLimit)
 		if err != nil {
 			return err
@@ -363,6 +381,11 @@ func (s *PostgresStore) UpdateTenant(ctx context.Context, id string, ifVersion i
 		next := cloneTenant(cur)
 		if err := update(&next); err != nil {
 			return err
+		}
+		if next.Policy != cur.Policy {
+			if err := policyRefCheck(next.Policy, "", lookupPolicyTx(ctx, tx), s.configPolicies()); err != nil {
+				return err
+			}
 		}
 		rate, err := encodeRateLimit(&next.RateLimit)
 		if err != nil {
@@ -417,6 +440,10 @@ ciphertext = '', nonce = '', wrapped_dek = '' WHERE tenant_id = $1 AND deleted_a
 WHERE tenant_id = $1 AND deleted_at IS NULL`, id, v); err != nil {
 			return dbErr("delete the tenant's endpoints", err)
 		}
+		if _, err := tx.Exec(ctx, `UPDATE cp_policies SET deleted_at = now(), updated_at = now(), version = $2
+WHERE tenant_id = $1 AND deleted_at IS NULL`, id, v); err != nil {
+			return dbErr("delete the tenant's policies", err)
+		}
 		return nil
 	})
 	return out, err
@@ -457,13 +484,16 @@ func (s *PostgresStore) GetKey(ctx context.Context, id string) (Key, error) {
 
 // insertKey inserts k at version v, after checking that its tenant is
 // active.
-func insertKey(ctx context.Context, tx pgx.Tx, k Key, v int64) (Key, error) {
+func insertKey(ctx context.Context, tx pgx.Tx, k Key, v int64, isConfig configPolicies) (Key, error) {
 	t, err := getTenant(ctx, tx, k.TenantID)
 	switch {
 	case err != nil:
 		return Key{}, err
 	case t.Deleted():
 		return Key{}, ErrDeleted
+	}
+	if err := policyRefCheck(k.Policy, k.TenantID, lookupPolicyTx(ctx, tx), isConfig); err != nil {
+		return Key{}, err
 	}
 	rate, err := encodeRateLimit(k.RateLimit)
 	if err != nil {
@@ -487,7 +517,7 @@ func (s *PostgresStore) CreateKey(ctx context.Context, k Key) (Key, error) {
 	var out Key
 	err := s.write(ctx, "create the key", func(tx pgx.Tx, v int64) error {
 		var err error
-		out, err = insertKey(ctx, tx, k, v)
+		out, err = insertKey(ctx, tx, k, v, s.configPolicies())
 		return err
 	})
 	return out, err
@@ -509,6 +539,11 @@ func (s *PostgresStore) UpdateKey(ctx context.Context, id string, ifVersion int6
 		next := cloneKey(cur)
 		if err := update(&next); err != nil {
 			return err
+		}
+		if next.Policy != cur.Policy {
+			if err := policyRefCheck(next.Policy, cur.TenantID, lookupPolicyTx(ctx, tx), s.configPolicies()); err != nil {
+				return err
+			}
 		}
 		rate, err := encodeRateLimit(next.RateLimit)
 		if err != nil {
@@ -575,7 +610,7 @@ func (s *PostgresStore) RotateKey(ctx context.Context, id string, ifVersion int6
 		}
 		// The settings come from the row this write locked, so a change
 		// committed just before is not lost on the new key.
-		if created, err = insertKey(ctx, tx, rotated(cur, next), v); err != nil {
+		if created, err = insertKey(ctx, tx, rotated(cur, next), v, s.configPolicies()); err != nil {
 			return err
 		}
 		endOld(&cur, now, grace)

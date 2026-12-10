@@ -17,6 +17,6 @@ func RestartOnly() []string {
 		"logging", "storage", "telemetry", "evaluation", "cache", "semantic_cache", "prompt_cache",
 		"routing.breaker", "routing.rate_limit_cooldown",
 		"routing.fallback.retry_budget_ratio", "routing.fallback.retry_budget_min",
-		"control_plane.enabled", "control_plane.credentials", "control_plane.endpoints",
+		"control_plane.enabled", "control_plane.credentials", "control_plane.endpoints", "control_plane.policies.enabled",
 	}
 }

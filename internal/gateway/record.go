@@ -15,7 +15,9 @@ import (
 	"switchyard/internal/budget"
 	"switchyard/internal/catalog"
 	"switchyard/internal/config"
+	"switchyard/internal/controlplane"
 	"switchyard/internal/health"
+	"switchyard/internal/policy"
 	"switchyard/internal/providers"
 	"switchyard/internal/reqctx"
 	"switchyard/internal/router"
@@ -27,6 +29,12 @@ import (
 // record collects what one request did, for its metrics and its
 // access-log annotations.
 type record struct {
+	// pol is the policy engine of the request, from the directory it
+	// authenticated against; nil before knownCaller.
+	pol *policy.Engine
+	// dir is the directory the request authenticated against, loaded once
+	// (knownCaller); nil before knownCaller.
+	dir      *controlplane.Directory
 	g        *snapshot
 	ctx      context.Context
 	start    time.Time
@@ -242,13 +250,18 @@ func (g *snapshot) knownCaller(ex Exchange, rec *record) bool {
 		rec.caller = noTenant
 		return true
 	}
+	// One directory load for the whole request: its caller, its policy
+	// engine and its endpoints and credentials (review round 1).
+	dir := g.directory()
+	rec.dir = dir
 	if rec.caller == nil {
-		if p, ok := g.directory().Caller(rec.tenant, rec.keyID); ok {
+		if p, ok := dir.Caller(rec.tenant, rec.keyID); ok {
 			rec.caller, rec.scopes = p.Tenant, p.Budgets
 		}
 	}
-	if rec.caller != nil && g.policy.Known(*rec.caller, rec.keyID) {
-		rec.byok = g.newByok(rec.ctx, rec)
+	rec.pol = g.engineIn(dir)
+	if rec.caller != nil && rec.pol.Known(*rec.caller, rec.keyID) {
+		rec.byok = g.newByok(rec.ctx, rec, dir)
 		return true
 	}
 	rec.authenticated = false
@@ -488,6 +501,12 @@ func (r *record) routeAttrs(attrs []slog.Attr) []slog.Attr {
 	}
 	if rt.eff.MatchedQualityRule != "" {
 		attrs = append(attrs, slog.String("matched_quality_rule", rt.eff.MatchedQualityRule))
+	}
+	if rt.eff.TenantRule != "" {
+		attrs = append(attrs, slog.String("tenant_rule", rt.eff.TenantRule))
+	}
+	if rt.eff.TenantQualityRule != "" {
+		attrs = append(attrs, slog.String("tenant_quality_rule", rt.eff.TenantQualityRule))
 	}
 	attrs = append(attrs,
 		slog.String("profile", rt.eff.Profile),

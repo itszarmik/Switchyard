@@ -34,18 +34,10 @@ func PromptCachePolicyWithDefaults(p PromptCachePolicy) PromptCachePolicy {
 	return p
 }
 
-// applyPromptCacheDefaults fills every policy's prompt_cache block, every
-// rule's set.prompt_cache block, and the top-level prompt_cache.
+// applyPromptCacheDefaults fills the top-level prompt_cache. Policies'
+// prompt_cache blocks, their rules' included, are filled by
+// applyPolicyDefaults.
 func applyPromptCacheDefaults(c *Config) {
-	for i := range c.Policies {
-		p := &c.Policies[i]
-		p.PromptCache = PromptCachePolicyWithDefaults(p.PromptCache)
-		for j := range p.Rules {
-			if s := p.Rules[j].Set.PromptCache; s != nil {
-				*s = PromptCachePolicyWithDefaults(*s)
-			}
-		}
-	}
 	pc := &c.PromptCache
 	setDefault(&pc.AffinityTTL, Duration(DefaultAffinityTTL))
 	setDefault(&pc.Lookback, DefaultAffinityLookback)

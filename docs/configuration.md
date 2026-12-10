@@ -27,7 +27,7 @@ defaults, then the file and its includes, then the environment overrides
 
 **Reload.** SIGHUP or `POST /admin/v1/reload` applies a changed file
 without a restart, except for these keys and everything under them, which
-are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `prompt_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`, `control_plane.enabled`, `control_plane.credentials`, `control_plane.endpoints`. So do the
+are reported as `restart_required` and need one: `server.listen`, `server.admin_listen`, `server.max_request_bytes`, `server.max_header_bytes`, `server.read_header_timeout`, `server.body_read_timeout`, `server.write_timeout`, `server.idle_timeout`, `server.shutdown_delay`, `server.shutdown_grace`, `server.tls`, `logging`, `storage`, `telemetry`, `evaluation`, `cache`, `semantic_cache`, `prompt_cache`, `routing.breaker`, `routing.rate_limit_cooldown`, `routing.fallback.retry_budget_ratio`, `routing.fallback.retry_budget_min`, `control_plane.enabled`, `control_plane.credentials`, `control_plane.endpoints`, `control_plane.policies.enabled`. So do the
 features a reload turns on that are built only at startup: the semantic
 cache (`policies[].cache.semantic`), shadow sampling
 (`policies[].shadow.sample_rate`) and, with `storage.mode: redis`, a
@@ -260,6 +260,7 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `policies[].id` | string | - | `id` names the policy. Same rules as `provider.id`. |
+| `policies[].extends` | string | - | `extends` names the policy this one inherits from (DESIGN §13.3): every field this policy leaves unset comes from it; the cache, prompt_cache and hedging blocks merge field by field; and the parent's rules follow this policy's own. Chains are acyclic and at most 4 extends deep. Empty means none. |
 | `policies[].profile` | string | - | `profile` is the default profile for "auto" requests. Empty means routing.default_profile. |
 | `policies[].allowed_profiles` | list of strings | - | `allowed_profiles` lists the profiles callers may select by model name or header. Empty means all. |
 | `policies[].allow` | list of strings | - | `allow` and `deny` are glob patterns over deployment IDs (model@provider). Empty `allow` means allow all; `deny` wins over `allow`. |
@@ -274,8 +275,9 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `policies[].max_cost_per_request_usd` | decimal | - | `max_cost_per_request_usd` is a hard cap on a request's estimated cost. |
 | `policies[].on_unmet` | string | `best_effort` | `on_unmet` is best_effort or reject: what happens when no candidate meets the soft constraints (quality, latency). Default best_effort. |
 | `policies[].rules` | list of objects | - | `rules` are evaluated in order; the first whose match holds applies its set. |
-| `policies[].rules[].name` | string | - | Rule is one policy rule. |
-| `policies[].rules[].match` | object | - | RuleMatch holds when every condition that is set holds. An empty match is unconditional. |
+| `policies[].rules[].name` | string | - | `name` names the rule, unique within its policy; route explain and the access log report it. |
+| `policies[].rules[].when` | string | - | `when` is a rule expression (DESIGN §13.2), ANDed with the match block, such as `glob(model, "gpt-*") && time.hour &gt;= 22`. A rule whose expression reads task, difficulty or est_input_tokens is a quality rule. |
+| `policies[].rules[].match` | object | - | `match` holds when every condition it sets holds; an empty match is unconditional. |
 | `policies[].rules[].match.model` | string | - | `model` is a glob over the requested model name. |
 | `policies[].rules[].match.profile` | string | - | `profile` matches the requested profile. |
 | `policies[].rules[].match.task` | string | - | `task` matches the assessed (or hinted) category. |
@@ -289,7 +291,7 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `policies[].rules[].match.has_tools` | string | - | `stream`, `has_tools` and `has_images` are "true" or "false"; empty means either. |
 | `policies[].rules[].match.has_images` | string | - | `stream`, `has_tools` and `has_images` are "true" or "false"; empty means either. |
 | `policies[].rules[].match.est_input_tokens_gte` | integer | - | `est_input_tokens_gte` matches requests at least this large; 0 means unset. |
-| `policies[].rules[].set` | object | - | PolicyOverride is what a rule sets. Zero values and nil slices mean "keep the policy's value". |
+| `policies[].rules[].set` | object | - | `set` is what the rule overrides when it applies: a zero value or a list left out keeps the policy's value. |
 | `policies[].rules[].set.profile` | string | - | `profile` is the default profile for "auto" requests. Empty means routing.default_profile. |
 | `policies[].rules[].set.min_quality` | number | - | `min_quality` is the quality bar in [0, 1] (DESIGN §10.4). |
 | `policies[].rules[].set.prefer` | list of strings | - | `prefer` lists ordered globs; earlier patterns form higher preference tiers, and cost decides within a tier. |
@@ -495,3 +497,8 @@ Keys at the top level of the file. Sections that hold further keys link to their
 | `control_plane.endpoints.egress.allow_hosts` | list of strings | - | `allow_hosts`, when set, restricts endpoints to host names matching one of these globs ("*.openai.azure.com"; "*" matches one label or more). Empty allows any public host. |
 | `control_plane.endpoints.egress.allowed_ports` | list of integers | `[443]` | `allowed_ports` are the ports a tenant endpoint may use. Default [443]. |
 | `control_plane.endpoints.egress.allow_http` | boolean | `false` | `allow_http` allows plain http:// endpoints. Default false. |
+| `control_plane.policies` | object | - | `policies` configures policies stored in the database (DESIGN §13, §17.2): operator policies, managed with the operator token, and tenant policies, managed by the operator or the tenant's own admin tokens, which can only tighten the policy the operator assigned to the tenant. Changing enabled needs a restart. |
+| `control_plane.policies.enabled` | boolean | `false` | `enabled` puts the database's policies in force: the admin API creates them and the gateway routes by them. Off, they are not in force at all (tenants and keys that name one fail closed), and the admin API only lists, reads and deletes them. It needs control_plane.enabled. Default false. |
+| `control_plane.policies.max_per_tenant` | integer | `20` | `max_per_tenant` caps the policies of one tenant. Default 20. |
+| `control_plane.policies.max_rules` | integer | `64` | `max_rules` caps the rules of one database policy (its own, not the ones it inherits). Default 64. |
+| `control_plane.policies.max_operator` | integer | `500` | `max_operator` caps the operator policies in the database. Default 500. |

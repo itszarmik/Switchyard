@@ -52,6 +52,7 @@ JSON="Content-Type: application/json"
 | `GET /admin/v1/providers` | Deployments' health, breakers, latency statistics and in-flight requests ([DESIGN §15.5](DESIGN.md)) |
 | `GET /admin/v1/usage` | The usage report of one tenant (`?tenant=`) or all ([DESIGN §12.5](DESIGN.md)) |
 | `POST /admin/v1/cache/purge` | Purge one tenant's response-cache entries |
+| `POST /admin/v1/explain` | Explain how a key's request would be routed, with the directory and policies in force ([Explain as a key](#explain-as-a-key)) |
 | `POST /admin/v1/reload` | Reload the configuration |
 | `GET /admin/v1/control-plane` | This replica's control plane: on or off, installation id, version, last sync |
 | `GET`, `POST /admin/v1/tenants` | List and create tenants |
@@ -356,8 +357,9 @@ curl -s -H "$AUTH" -H "$JSON" $ADMIN/admin/v1/tenants/acme/keys -d '{"id": "acme
 curl -s -H "$AUTH" -H "$JSON" $ADMIN/admin/v1/tenants/acme/keys -d '{"hash": "sha256:0f7d…"}'
 ```
 
-Fields: `id`, `tags`, `policy`, `rate_limit` (replaces the tenant's for this
-key), `expires_at` (RFC 3339, in the future), `hash` (`sha256:` and 64
+Fields: `id`, `tags`, `policy` (a configuration policy, an operator policy
+from the database, or one of the tenant's own policies), `rate_limit`
+(replaces the tenant's for this key), `expires_at` (RFC 3339, in the future), `hash` (`sha256:` and 64
 lowercase hex digits). `201` with the key object, plus `key` (the plaintext)
 when the server generated it: **store it now; it is never shown again**, and
 only its SHA-256 and its last four characters are kept. `409 hash_conflict`
@@ -731,10 +733,190 @@ deployments, and its own models are unknown again.
 | 429 | `verify_rate_limited` | More than 5 verifications a minute for the tenant |
 | 502 | `endpoint_unreachable` | `?verify=true` and the endpoint could not be reached |
 
+## Policies
+
+With `control_plane.policies.enabled` (restart-only; it needs
+`control_plane.enabled`), policies live in the control plane's database
+too (DESIGN §13.3-13.5). **Operator policies** are global, managed with the
+operator token under `/admin/v1/policies`; their ids follow the
+configuration's id rules. **Tenant policies** belong to one database tenant,
+managed by the operator or that tenant's admin tokens under
+`/admin/v1/tenants/{id}/policies`, are created by `name`, and have the id
+`~<tenant>.<name>`, which keys name. With it off, the database's policies
+are not in force (tenants and keys that name one fail closed), references to
+them are refused, creates and replaces answer `404 policies_disabled`, and
+the routes still list, read and delete them so that you can clean up.
+
+A policy's body is a configuration policy as JSON, with the YAML field names
+and `extends`: prices are decimal strings (`"0.05"`), durations Go duration
+strings (`"30s"`), `stream`, `has_tools` and `has_images` in a rule's
+`match` booleans. Fields left out are inherited from the parent when the
+policy `extends` one, or take the configuration's defaults otherwise.
+
+```sh
+# An operator policy over the configuration's "base".
+curl -s -H "$AUTH" -H "$JSON" $ADMIN/admin/v1/policies -d '{
+  "id": "eu-batch", "extends": "base", "require_tags": ["region_eu"],
+  "max_cost_per_request_usd": "0.05",
+  "rules": [{"name": "nightly", "when": "time.hour >= 22 && !stream", "set": {"profile": "cheap"}}]}'
+# {"object":"policy","id":"eu-batch","source":"database","policy":{…},"flattened":{…},
+#  "chain":["eu-batch","base"],"hash":"3fa1c0d2e4b59a71","status":"active","version":57,…}
+
+# Validate and flatten without storing.
+curl -s -H "$AUTH" -H "$JSON" "$ADMIN/admin/v1/policies?dry_run=true" -d '{"id":"eu-batch","extends":"base"}'
+
+# A tenant's own policy, with the tenant's token, assigned to one of its keys.
+curl -s -H "Authorization: Bearer $ACME_TOKEN" -H "$JSON" $ADMIN/admin/v1/tenants/acme/policies \
+  -d '{"name": "strict", "extends": "eu-batch", "deny": ["*@experimental"]}'
+curl -s -H "Authorization: Bearer $ACME_TOKEN" -H "$JSON" -X PATCH $ADMIN/admin/v1/keys/acme-backend -d '{"policy": "~acme.strict"}'
+```
+
+| Route | |
+|---|---|
+| `GET /admin/v1/policies` | the configuration's policies (`source: config`, read only) and the operator's, in id order, paged |
+| `POST /admin/v1/policies` | create an operator policy: `id` and the body; `?dry_run=true`, `?adopt=true` |
+| `GET`, `PUT`, `DELETE /admin/v1/policies/{id}` | read (a configuration id reads the configuration's; `?source=database` the database's), replace the whole body (`If-Match`), delete |
+| `GET`, `POST /admin/v1/tenants/{id}/policies` | list, create (`name` and the body; `?dry_run=true`) |
+| `GET`, `PUT`, `DELETE /admin/v1/tenants/{id}/policies/{name}` | read, replace, delete |
+
+The policy object has `policy` (the policy's own fields), `flattened` (with
+everything it inherits, when the directory in force holds it), `chain`, its
+content `hash` (which keys cached auto-routed answers: an edit of the policy
+or an ancestor changes it), `skipped` (why the directory in force skips it,
+after a reload that invalidated it), `warnings` (on writes), `status`,
+timestamps and `version` (the `ETag`).
+
+**Validation.** Every write runs the configuration's own validation
+(`config.CheckPolicy`) on the flattened policy against the configuration in
+force, and answers `400 invalid_value` naming the field (`rules[0].when` with
+the expression error's line and column, `extends` with the chain). Also:
+
+- An operator policy may extend a configuration policy or another operator
+  policy, and may not take a configuration policy's id or `default` (`409
+  id_conflict`). A tenant policy must root in the policy the operator
+  assigned to its tenant (the tenant's policy, else `default`, else the
+  built-in defaults: then its chain holds only the tenant's own policies),
+  directly or through the tenant's own policies; another tenant's policies
+  answer as unknown.
+- A tenant token's `extends` must be its tenant's base policy or one of its
+  own policies, `~<tenant>.<name>`; anything else, or a chain that does not
+  resolve, gets one fixed `400 invalid_value` (param `extends`) whether the
+  id exists or not. A tenant token sees a flattened policy with the rules it
+  inherits from its base by `{name, from}` only, and its chain up to the
+  base; the operator sees everything. `from` is set in answers only.
+- In a tenant policy, a glob the tenant writes (`match.model`,
+  `match.header`, `match.tags`, `glob()` in `when`, `allow`, `deny`,
+  `prefer`) is at most 256 bytes with at most 16 `*` runs and 16 character
+  classes of at most 32 ranges in all (`[a-z]` is one range, `[abc]`
+  three); each list the tenant writes (`allow`, `deny`, `prefer`,
+  `require_tags`, and the same in a rule's `set`) has at most 64 entries;
+  and the rules and lists the tenant wrote along the chain have at most 32
+  glob conditions and 2,048 evaluation units (1 per rule, per match
+  condition, per expression node and per list entry, plus 1 per class
+  range of a glob): `400 invalid_value` (param `rules`, or the field).
+  What the tenant inherits from its base (the operator's lists and rules)
+  is never counted or capped.
+- **A tenant's glob never matches a value over 4 KiB** (a header whose
+  values add up to more, a model name or tag that long). End users choose
+  their headers, so they can pad one to make a rule that matches on it not
+  apply. That is safe for a rule that loosens nothing, since a tenant
+  policy only tightens its base, but a rule meant to tighten when a header
+  is absent or does not match must not rely on the glob alone: write it to
+  tighten unless the header is present and matches, for example `"when":
+  "!glob(header(\"X-Team\"), \"payments-*\")"`, which applies to a padded
+  value too.
+- A tenant policy may not set `routing_mode` (in the policy or a rule),
+  `baseline_model`, `shadow` or `tenant_endpoints`: `400
+  operator_only_field`. Whatever else it sets can only tighten its base, for
+  every request (DESIGN §13.4).
+- A policy that turns on the exact cache (with `storage.mode: redis` and no
+  configuration policy caching at startup), the semantic cache, shadow
+  sampling or prompt-cache affinity when this gateway did not start with
+  that feature answers `400 feature_not_enabled`, naming it.
+- Limits (`control_plane.policies`): `max_per_tenant` (20) tenant policies
+  per tenant and `max_operator` (500) operator policies (`409
+  policy_limit`, counted within the write); `max_rules` (64) rules of its
+  own per policy (`400`). Bodies are at most 64 KiB, decoded strictly.
+- `DELETE` of a policy an active tenant, key or policy names answers `409
+  policy_in_use`, listing them, checked within the delete's own write.
+  Deleting a tenant deletes its policies. `DELETE ?dry_run=true` answers
+  `400 invalid_value` and deletes nothing. A database row that a
+  configuration policy of the same id shadows (`skipped: id_collision`,
+  reached with `?source=database`) is deleted whatever names the id: those
+  references use the configuration's policy.
+- Creating a policy whose id an active tenant, key or policy already names
+  (a configuration policy a reload removed, whose tenants now fail closed;
+  a deleted policy's id) answers `409 policy_id_referenced`, listing them,
+  checked within the create's own write: they would silently route by the
+  new policy. `?adopt=true` creates it anyway, and they use it from then
+  on; the audit line says `adopt: true`. This is the way to move a policy
+  from the configuration to the database without a window in which its
+  tenants fail closed: remove it from the configuration and reload, then
+  at once `POST` it with `?adopt=true` (or, with no window at all, create
+  it under a new id, repoint the tenants and keys, then remove the
+  configuration's).
+- A `PUT` that would invalidate a policy extending this one (it would be
+  skipped and its tenants' keys refused) answers `409
+  policy_breaks_children` listing them, unless `?force=true`; a dry run
+  lists them as `breaks_children`. The check reads this replica's
+  directory, so it is best effort: a child created a moment earlier on
+  another replica may not be listed. The directory build is the
+  authority: a child the change invalidates is skipped with a reason
+  (`skipped` on reads, `switchyard_policy_skipped`) and a log line.
+- A tenant or key that names a database policy deleted meanwhile, or an id
+  neither the database nor the configuration has, is refused within the
+  write (`400 invalid_value`, param `policy`).
+
+Writes are audited as `policy.create`, `policy.replace` and `policy.delete`
+with the policy id, its `extends`, rule count and hash; dry runs too, with
+`dry_run: true`.
+
+Route explain (`POST /switchyard/v1/route/explain`, any API key) shows, in
+`rule_trace`, the failing condition or sub-expression only for rules the
+caller's own tenant wrote; the operator's rules show their name, source
+and `"condition not met"`. `POST /admin/v1/explain` (below) and
+`switchyard route explain` show the operator every condition.
+`tenant_rule` and `tenant_quality_rule` name the tenant policy's rules
+that applied; `matched_rule` stays the base's.
+
+### Explain as a key
+
+`POST /admin/v1/explain` explains how this replica would route a request
+from a key, or from a caller of a tenant without a key, with the
+directory and policies in force (database tenants, keys and policies
+included), calling no upstream and charging nothing. The body:
+
+```json
+{"tenant": "acme", "key": "acme-backend",
+ "headers": {"X-Switchyard-Profile": "cheap"},
+ "request": {"model": "auto", "messages": [{"role": "user", "content": "hi"}]}}
+```
+
+`request` is a chat completions or Responses body; `headers` the request
+headers that matter to routing (policy headers, `X-Switchyard-Tags`);
+`key` may be left out. The answer is the explanation route explain gives.
+With the operator's token, its `rule_trace` shows every rule's failing
+condition. A tenant admin token may explain its own tenant's keys only
+(`tenant` defaults to its own; another tenant is `400 unknown_tenant`, as
+an unknown one) and gets the API key's view: the operator's rules by name
+and outcome only. An unknown key is `400 unknown_key`; a malformed body
+`400 invalid_request`; a request the gateway would refuse gets the error
+it would answer with. Every call writes an audit line `route.explain` with
+the tenant, the key and whether the trace was full, never the request.
+Explain (this endpoint and the public one) never decrypts a tenant's
+stored credentials: it takes them as usable, their health still
+applying, so a credential the KMS cannot decrypt shows as eligible here
+and is refused only by a real request.
+
+```sh
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" -H "$JSON" -X POST $ADMIN/admin/v1/explain \
+  -d '{"tenant":"acme","key":"acme-backend","request":{"model":"auto","messages":[{"role":"user","content":"hi"}]}}'
+```
+
 ## Tenant admin tokens
 
 A **tenant admin token** (`sya_` and 43 characters) lets a tenant manage its
-own keys, credentials and endpoints without the operator's admin token. Only the
+own keys, credentials, endpoints and policies without the operator's admin token. Only the
 operator creates one; its value is in the create answer only, and the
 database keeps its SHA-256 hash and last four characters.
 
@@ -762,20 +944,23 @@ routes take a tenant token, and only for its own tenant.
 |---|---|
 | `GET /admin/v1/tenants` | lists its own tenant only |
 | `GET /admin/v1/tenants/{id}` | its own tenant |
-| `GET`, `POST /admin/v1/tenants/{id}/keys` | its own tenant's keys; a key it creates may set `id`, `hash` and `expires_at`, not `tags`, `policy` or `rate_limit` (`403 forbidden_scope`, naming the field) |
-| `GET`, `PATCH`, `DELETE /admin/v1/keys/{id}`, `POST …/rotate` | its own tenant's keys; a patch may set `expires_at` only |
+| `GET`, `POST /admin/v1/tenants/{id}/keys` | its own tenant's keys; a key it creates may set `id`, `hash`, `expires_at` and `policy` (one of its tenant's own policies, `~<tenant>.<name>`), not `tags` or `rate_limit` (`403 forbidden_scope`, naming the field) |
+| `GET`, `PATCH`, `DELETE /admin/v1/keys/{id}`, `POST …/rotate` | its own tenant's keys; a patch may set `expires_at`, and `policy` to one of its tenant's own policies or `null`, on a key whose policy is none or one of its own (a policy the operator assigned stays: `403 forbidden_scope`) |
+| `GET`, `POST`, `PUT`, `DELETE …/policies` | its own tenant's policies ([Policies](#policies)) |
 | `GET`, `POST`, `PUT`, `DELETE …/credentials` | its own tenant's credentials |
 | `GET`, `POST`, `PUT`, `DELETE …/endpoints` | its own tenant's endpoints, without `tags` (`403 forbidden_scope`) |
 | `GET …/admin-tokens`, `DELETE …/admin-tokens/{tok}` | its own tenant's tokens (it may revoke itself) |
 | `GET /admin/v1/usage` | its own tenant's report (`?tenant=` may be omitted) |
 | `POST /admin/v1/cache/purge` | its own tenant's cache (`tenant` may be omitted) |
+| `POST /admin/v1/explain` | its own tenant's keys (`tenant` may be omitted), with the API key's view of the rule trace |
 
-Every other route (`/providers`, `/reload`, `/control-plane`, tenant
-creation, change and deletion, `/credentials/rewrap`, admin token creation)
+Every other route (`/providers`, `/reload`, `/control-plane`, operator
+policies (`/admin/v1/policies`), tenant creation, change and deletion
+(assigning a tenant's policy included), `/credentials/rewrap`, admin token creation)
 answers `403 forbidden_scope`, audited with the actor. Another tenant's
 objects, configuration keys included, answer `404`, exactly as missing
-ones do, checked before anything else looks at them (the cache purge
-answers `400 unknown_tenant`, its answer for any unknown tenant).
+ones do, checked before anything else looks at them (the cache purge and
+explain answer `400 unknown_tenant`, their answer for any unknown tenant).
 Credential ids are per tenant, so creating one never reveals another
 tenant's. **API key ids are global** (as since P14): creating a key with
 an id any tenant (or the configuration) uses answers `409 id_conflict`,
